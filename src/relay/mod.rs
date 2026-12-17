@@ -2692,6 +2692,8 @@ pub async fn start(
             "/agent/upload",
             axum::routing::post(upload_handler).layer(axum::extract::DefaultBodyLimit::disable()),
         )
+        // Stateless JSON replies only. Axum returns 405 (Allow: POST) for GET/DELETE.
+        .route("/agent/mcp", axum::routing::post(mcp::streamable_handler))
         .route("/agent/mcp/sse", get(mcp::sse_handler))
         .route(
             "/agent/mcp/messages",

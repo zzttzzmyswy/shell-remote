@@ -17,6 +17,9 @@ use uuid::Uuid;
 use crate::proto::{Message as ProtoMessage, Permission};
 use crate::relay::SharedState;
 
+mod streamable;
+pub(super) use streamable::streamable_handler;
+
 pub(crate) struct SseCleanup {
     pub inner: ReceiverStream<String>,
     pub state: Arc<SharedState>,
@@ -50,26 +53,13 @@ pub async fn sse_handler(
     headers: axum::http::HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let server_auth = state.server_auth.read().await.clone();
-    if !server_auth.is_empty() {
-        let header_auth = headers
-            .get("x-auth")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let query_auth = params.get("auth").map(|s| s.as_str()).unwrap_or("");
-        let auth = if header_auth.is_empty() {
-            query_auth
-        } else {
-            header_auth
-        };
-        if !crate::relay::auth::constant_time_eq(auth, &server_auth) {
-            return Sse::new(tokio_stream::once(Ok::<_, Infallible>(
-                Event::default().event("error").data(
-                    r#"{"code":"AUTH_INVALID_PASSWORD","message":"Invalid server password"}"#,
-                ),
-            )))
-            .into_response();
-        }
+    if !crate::relay::auth::server_password_ok(&state, &headers, params.get("auth")).await {
+        return Sse::new(tokio_stream::once(Ok::<_, Infallible>(
+            Event::default().event("error").data(
+                r#"{"code":"AUTH_INVALID_PASSWORD","message":"Invalid server password"}"#,
+            ),
+        )))
+        .into_response();
     }
 
     let mcp_session_id = Uuid::new_v4().to_string();
@@ -141,49 +131,40 @@ pub fn build_mcp_exec_message(
     }
 }
 
+// Both transports share one budget. Count each batch item, including notifications.
+async fn within_quota(state: &SharedState, headers: &axum::http::HeaderMap, count: usize) -> bool {
+    let key = format!("mcp:{}", crate::relay::auth::client_ip(headers));
+    let mut limiter = state.rate_limiter.write().await;
+    (0..count).all(|_| limiter.check(&key, 60, std::time::Duration::from_secs(60)))
+}
+
+async fn authorized(
+    state: &SharedState,
+    headers: &axum::http::HeaderMap,
+    params: &HashMap<String, String>,
+    body: &Value,
+) -> bool {
+    let body_auth = body.get("auth").and_then(Value::as_str).map(str::to_owned);
+    let fallback = params.get("auth").filter(|s| !s.is_empty()).or(body_auth.as_ref());
+    crate::relay::auth::server_password_ok(state, headers, fallback).await
+}
+
 pub async fn messages_handler(
     State(state): State<Arc<SharedState>>,
     headers: axum::http::HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
-    // Rate limit
-    {
-        let client_ip = crate::relay::auth::client_ip(&headers);
-        let mut rl = state.rate_limiter.write().await;
-        if !rl.check(&format!("mcp:{client_ip}"), 60, std::time::Duration::from_secs(60)) {
-            return (
-                axum::http::StatusCode::TOO_MANY_REQUESTS,
-                "Too many requests",
-            )
-                .into_response();
-        }
+    if !within_quota(&state, &headers, 1).await {
+        return (axum::http::StatusCode::TOO_MANY_REQUESTS, "Too many requests").into_response();
     }
-
-    // Server auth check
-    let server_auth = state.server_auth.read().await.clone();
-    if !server_auth.is_empty() {
-        let header_auth = headers
-            .get("x-auth")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let query_auth = params.get("auth").map(|s| s.as_str()).unwrap_or("");
-        let body_auth = body.get("auth").and_then(|v| v.as_str()).unwrap_or("");
-        let auth = if !header_auth.is_empty() {
-            header_auth
-        } else if !query_auth.is_empty() {
-            query_auth
-        } else {
-            body_auth
-        };
-        if !crate::relay::auth::constant_time_eq(auth, &server_auth) {
-            return Json(json!({
-                "jsonrpc": "2.0",
-                "id": body.get("id").cloned().unwrap_or(Value::Null),
-                "error": {"code": -32001, "message": "Invalid server password"}
-            }))
-            .into_response();
-        }
+    if !authorized(&state, &headers, &params, &body).await {
+        return Json(json!({
+            "jsonrpc": "2.0",
+            "id": body.get("id").cloned().unwrap_or(Value::Null),
+            "error": {"code": -32001, "message": "Invalid server password"}
+        }))
+        .into_response();
     }
 
     let mcp_session_id = match params.get("sessionId") {
@@ -206,7 +187,7 @@ pub async fn messages_handler(
     let url_token = params.get("token").cloned();
 
     tokio::spawn(async move {
-        if let Some(result) = process_mcp_request(&state_clone, url_token, &body_clone).await {
+        if let Some(result) = process_mcp_request(&state_clone, url_token, &body_clone, Transport::Sse).await {
             let response_text = serde_json::to_string(&result).unwrap_or_default();
             crate::relay::ws::deliver(&sse_tx, "message", response_text);
         }
@@ -215,12 +196,19 @@ pub async fn messages_handler(
     (axum::http::StatusCode::ACCEPTED, "").into_response()
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Transport {
+    Sse,
+    Streamable,
+}
+
 async fn process_mcp_request(
     state: &Arc<SharedState>,
     url_token: Option<String>,
     body: &Value,
+    transport: Transport,
 ) -> Option<Value> {
-    process_mcp_request_with_grace(state, url_token, body, MCP_WAIT_GRACE).await
+    process_mcp_request_with_grace(state, url_token, body, MCP_WAIT_GRACE, transport).await
 }
 
 /// Extra time the relay waits beyond the agent's own `timeout_ms`.
@@ -238,6 +226,7 @@ async fn process_mcp_request_with_grace(
     url_token: Option<String>,
     body: &Value,
     wait_grace: std::time::Duration,
+    transport: Transport,
 ) -> Option<Value> {
     let method = body.get("method").and_then(|m| m.as_str()).unwrap_or("");
 
@@ -252,11 +241,17 @@ async fn process_mcp_request_with_grace(
     };
 
     Some(match method {
+        "ping" if transport == Transport::Streamable => {
+            json!({"jsonrpc":"2.0","id":request_id,"result":{}})
+        }
         "initialize" => json!({
             "jsonrpc": "2.0",
             "id": request_id,
             "result": {
-                "protocolVersion": "2024-11-05",
+                "protocolVersion": match transport {
+                    Transport::Sse => "2024-11-05",
+                    Transport::Streamable => streamable::negotiate(body),
+                },
                 "serverInfo": {
                     "name": "shell-remote",
                     "version": env!("CARGO_PKG_VERSION")
@@ -343,6 +338,9 @@ FILE TRANSFER (bytes bypass LLM context — use for files of any size):\n  uploa
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty());
 
+            // Preserve legacy audit attribution, but never record even a short
+            // token in the new transport's optional command audit.
+            let audit_token = if transport == Transport::Sse { token } else { "" };
             let (session_id, permission) = match state.sessions.authenticate(token).await {
                 Some(r) => r,
                 None => {
@@ -361,7 +359,7 @@ FILE TRANSFER (bytes bypass LLM context — use for files of any size):\n  uploa
 
             if permission == Permission::ReadOnly {
                 audit_mcp_call(
-                    state, &session_id, token, permission, cmd, timeout_ms_val,
+                    state, &session_id, audit_token, permission, cmd, timeout_ms_val,
                     0, "rejected_readonly", None, "", "",
                 );
                 return Some(json!({"jsonrpc":"2.0","id":request_id,"error":{"code":-32002,"message":"Read-only token cannot call shell_remote"}}));
@@ -406,7 +404,7 @@ FILE TRANSFER (bytes bypass LLM context — use for files of any size):\n  uploa
                     None => {
                         state.pending_mcp.write().await.remove(&mcp_req_id);
                         audit_mcp_call(
-                            state, &session_id, token, permission, cmd, timeout_ms_val,
+                            state, &session_id, audit_token, permission, cmd, timeout_ms_val,
                             0, "no_agent", None, "", "",
                         );
                         return Some(json!({"jsonrpc":"2.0","id":request_id,"result":{"content":[{"type":"text","text":"Error: No agent connected for this session"}],"isError":true}}));
@@ -429,7 +427,7 @@ FILE TRANSFER (bytes bypass LLM context — use for files of any size):\n  uploa
                     let exit_code = value.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(0);
                     let duration_ms = started.elapsed().as_millis() as u64;
                     audit_mcp_call(
-                        state, &session_id, token, permission, cmd, timeout_ms_val,
+                        state, &session_id, audit_token, permission, cmd, timeout_ms_val,
                         duration_ms, "ok", Some(exit_code), stdout, stderr,
                     );
                     let mut text = String::new();
@@ -458,7 +456,7 @@ FILE TRANSFER (bytes bypass LLM context — use for files of any size):\n  uploa
                     state.pending_mcp.write().await.remove(&mcp_req_id);
                     let duration_ms = started.elapsed().as_millis() as u64;
                     audit_mcp_call(
-                        state, &session_id, token, permission, cmd, timeout_ms_val,
+                        state, &session_id, audit_token, permission, cmd, timeout_ms_val,
                         duration_ms, "timeout", None, "", "",
                     );
                     let waited_secs = timeout_dur.as_secs();
@@ -944,6 +942,39 @@ mod tests {
         (r.session_id, token, arx)
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn streamable_call_waits_for_agent_during_grace_without_sse() {
+        let state = make_state();
+        let (sid, token, mut agent) = register_with_agent_full(&state).await;
+        let request = json!({
+            "jsonrpc":"2.0", "id":"cmd", "method":"tools/call",
+            "params":{"name":"shell_remote","arguments":{"cmd":"pwd","timeout_ms":100}}
+        });
+        let response = tokio::spawn(streamable_handler(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            Query(HashMap::from([("token".into(), token)])),
+            Ok(Json(request)),
+        ));
+        let payload = next_mcp_exec_payload(&mut agent).await;
+        assert_eq!(payload["timeout_ms"], 100);
+        tokio::time::advance(std::time::Duration::from_secs(4)).await;
+        assert!(!response.is_finished());
+        let msg = json!({
+            "type":"mcp:result", "session_id":sid,
+            "payload":{"_mcp_request_id":payload["_mcp_request_id"],"stdout":"/fixture","exit_code":0}
+        });
+        crate::relay::ws::route_agent_message(&state, &sid, &msg.to_string()).await;
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 200);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["id"], "cmd");
+        assert_eq!(result_text(&reply), "/fixture");
+        assert!(state.pending_mcp.read().await.is_empty());
+        assert!(state.sse_sessions.read().await.is_empty());
+    }
+
     /// Drive one `tools/call` end to end against a scripted agent.
     ///
     /// `reply` gets the `mcp:exec` payload the relay sent the agent and returns
@@ -969,7 +1000,7 @@ mod tests {
         let task = {
             let state = state.clone();
             tokio::spawn(
-                async move { process_mcp_request_with_grace(&state, None, &body, grace).await },
+                async move { process_mcp_request_with_grace(&state, None, &body, grace, Transport::Sse).await },
             )
         };
 
