@@ -34,6 +34,114 @@ pub enum InputEvent {
     Scroll { dx: i32, dy: i32 },
     KeyDown { code: String },
     KeyUp { code: String },
+    /// Unicode 文本直输（Windows 走 `SendInput(KEYEVENTF_UNICODE)`，不受输入法/键位影响；
+    /// Linux 走 `enigo.text`）。
+    Text { text: String },
+    /// 串行注入线程内的有界延时（ms，上限 1000ms），供拖拽插值/双击/快捷键释放节拍使用。
+    Sleep { ms: u64 },
+}
+
+/// 将虚拟桌面物理像素坐标 `(px, py)` 归一化到 Windows `SendInput`
+/// `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` 要求的 `[0, 65535]`。
+///
+/// 使用像素中心取整 `((rel * 65536 + 32768) / dim).clamp(0, 65535)`：
+/// 在 Win32 内核 `(dx * vw) >> 16` 截断口径与 `round(dx * (vw - 1) / 65535)` 口径下，
+/// 对任意常见分辨率（1080p/2K/4K/多屏含负原点）与任意 DPI 缩放均实现 **0 像素偏移**。
+pub fn windows_virtual_desktop_abs(
+    px: i32,
+    py: i32,
+    vx: i32,
+    vy: i32,
+    vw: i32,
+    vh: i32,
+) -> Option<(i32, i32)> {
+    if vw <= 0 || vh <= 0 {
+        return None;
+    }
+    let rx = (px as i64 - vx as i64).clamp(0, vw as i64 - 1);
+    let ry = (py as i64 - vy as i64).clamp(0, vh as i64 - 1);
+    let nx = ((rx * 65536 + 32768) / (vw as i64)).clamp(0, 65535) as i32;
+    let ny = ((ry * 65536 + 32768) / (vh as i64)).clamp(0, 65535) as i32;
+    Some((nx, ny))
+}
+
+/// 将标准 `KeyboardEvent.code` 映射为 Windows `(VIRTUAL_KEY, is_extended)`。
+/// 独立纯函数，确保在 Linux 单测中也能完整校验快捷键（Ctrl+C/Alt+Tab/Win+R 等）映射。
+pub fn win_vk_from_code(code: &str) -> Option<(u16, bool)> {
+    Some(match code {
+        c if c.len() == 4 && c.starts_with("Key") && c.as_bytes()[3].is_ascii_alphabetic() => {
+            (c.as_bytes()[3].to_ascii_uppercase() as u16, false)
+        }
+        c if c.len() == 6 && c.starts_with("Digit") && c.as_bytes()[5].is_ascii_digit() => {
+            (c.as_bytes()[5] as u16, false)
+        }
+        "Backspace" => (0x08, false),
+        "Tab" => (0x09, false),
+        "Enter" => (0x0D, false),
+        "NumpadEnter" => (0x0D, true),
+        "Pause" => (0x13, false),
+        "CapsLock" => (0x14, false),
+        "Escape" => (0x1B, false),
+        "Space" => (0x20, false),
+        "PageUp" => (0x21, true),
+        "PageDown" => (0x22, true),
+        "End" => (0x23, true),
+        "Home" => (0x24, true),
+        "ArrowLeft" => (0x25, true),
+        "ArrowUp" => (0x26, true),
+        "ArrowRight" => (0x27, true),
+        "ArrowDown" => (0x28, true),
+        "PrintScreen" => (0x2C, true),
+        "Insert" => (0x2D, true),
+        "Delete" => (0x2E, true),
+        "MetaLeft" => (0x5B, true),
+        "MetaRight" => (0x5C, true),
+        "Numpad0" => (0x60, false),
+        "Numpad1" => (0x61, false),
+        "Numpad2" => (0x62, false),
+        "Numpad3" => (0x63, false),
+        "Numpad4" => (0x64, false),
+        "Numpad5" => (0x65, false),
+        "Numpad6" => (0x66, false),
+        "Numpad7" => (0x67, false),
+        "Numpad8" => (0x68, false),
+        "Numpad9" => (0x69, false),
+        "NumpadMultiply" => (0x6A, false),
+        "NumpadAdd" => (0x6B, false),
+        "NumpadSubtract" => (0x6D, false),
+        "NumpadDecimal" => (0x6E, false),
+        "NumpadDivide" => (0x6F, true),
+        "F1" => (0x70, false),
+        "F2" => (0x71, false),
+        "F3" => (0x72, false),
+        "F4" => (0x73, false),
+        "F5" => (0x74, false),
+        "F6" => (0x75, false),
+        "F7" => (0x76, false),
+        "F8" => (0x77, false),
+        "F9" => (0x78, false),
+        "F10" => (0x79, false),
+        "F11" => (0x7A, false),
+        "F12" => (0x7B, false),
+        "ShiftLeft" => (0xA0, false),
+        "ShiftRight" => (0xA1, true),
+        "ControlLeft" => (0xA2, false),
+        "ControlRight" => (0xA3, true),
+        "AltLeft" => (0xA4, false),
+        "AltRight" => (0xA5, true),
+        "Semicolon" => (0xBA, false),
+        "Equal" => (0xBB, false),
+        "Comma" => (0xBC, false),
+        "Minus" => (0xBD, false),
+        "Period" => (0xBE, false),
+        "Slash" => (0xBF, false),
+        "Backquote" => (0xC0, false),
+        "BracketLeft" => (0xDB, false),
+        "Backslash" => (0xDC, false),
+        "BracketRight" => (0xDD, false),
+        "Quote" => (0xDE, false),
+        _ => return None,
+    })
 }
 
 impl InputEvent {
@@ -139,7 +247,8 @@ pub fn parse_key(p: &serde_json::Value) -> Option<InputEvent> {
 
 /// Map a browser `KeyboardEvent.code` to an enigo `Key`.
 /// 字母/数字用 `Unicode(char)`（enigo 0.6 的 Layout 键以字符表达——
-/// X11 侧转 keysym、Windows 侧转 VK，均按 US 布局解释）。
+/// X11 侧转 keysym、Windows 侧已改用原生 `win_vk_from_code`）。
+#[cfg(any(not(windows), test))]
 fn key_from_code(code: &str) -> Option<enigo::Key> {
     use enigo::Key;
     Some(match code {
@@ -170,6 +279,7 @@ fn key_from_code(code: &str) -> Option<enigo::Key> {
         "AltLeft" | "AltRight" => Key::Alt,
         "MetaLeft" | "MetaRight" => Key::Meta,
         "CapsLock" => Key::CapsLock,
+        "PrintScreen" => Key::PrintScr,
         // ScrollLock 在 enigo 是平台条件变体（win 叫 Scroll），跨平台直接
         // 用 Unicode 符号键会错位 —— 暂不映射（极少用于远程操作）。
         "Pause" => Key::Pause,
@@ -200,17 +310,23 @@ fn key_from_code(code: &str) -> Option<enigo::Key> {
     })
 }
 
-/// The serial injection worker handle. The platform backend (enigo) is
+/// 队列元素：单条异步浏览器事件，或需要原子串行执行并回传结果的 MCP 批次。
+enum QueueItem {
+    Single(InputEvent),
+    Batch(Vec<InputEvent>, mpsc::Sender<Result<(), String>>),
+}
+
+/// The serial injection worker handle. The platform backend (enigo / Win32) is
 /// `!Send` on some platforms, so it only ever lives on the injection thread.
 pub struct InputInjector {
     /// 事件通道。**只有**本结构体持有发送端——drop 掉它就等于告诉 worker
     /// "没有更多输入了"，worker 排空后退出（测试与 stop 都依赖这点）。
-    tx: mpsc::Sender<InputEvent>,
+    tx: mpsc::Sender<QueueItem>,
     shared: Arc<QueueShared>,
 }
 
 impl InputInjector {
-    /// Spawn the injection thread. Returns immediately; the enigo backend is
+    /// Spawn the injection thread. Returns immediately; the platform backend is
     /// created lazily on the thread and failures surface as log lines (the
     /// stream keeps playing — losing input injection must not kill video).
     pub fn start() -> Self {
@@ -218,6 +334,12 @@ impl InputInjector {
         std::thread::Builder::new()
             .name("desktop-input".into())
             .spawn(move || {
+                #[cfg(windows)]
+                let backend: Result<Box<dyn InjectBackend>, String> = {
+                    crate::agent::desktop::capture::enable_dpi_awareness();
+                    Ok(Box::new(win_input::WinSendInputBackend))
+                };
+                #[cfg(not(windows))]
                 let backend = enigo::Enigo::new(&enigo::Settings::default())
                     .map(|e| Box::new(EnigoBackend { enigo: e }) as Box<dyn InjectBackend>)
                     .map_err(|e| format!("desktop input backend unavailable: {e}"));
@@ -229,7 +351,7 @@ impl InputInjector {
 
     /// 建队列 + 返回可发送的句柄（线程由 [`Self::start`] 或测试自行驱动）。
     fn with_queue() -> (Self, Arc<QueueShared>) {
-        let (tx, rx) = mpsc::channel::<InputEvent>();
+        let (tx, rx) = mpsc::channel::<QueueItem>();
         let shared = Arc::new(QueueShared {
             rx: Mutex::new(Some(rx)),
             closed: AtomicBool::new(false),
@@ -250,7 +372,7 @@ impl InputInjector {
     /// [`QueueShared::next`]）：发送侧不做任何重排，按下/抬起/滚轮的相对顺序
     /// 因此天然保持（拖拽不会被压成点击）。
     pub fn send(&self, ev: InputEvent) {
-        if self.tx.send(ev.clone()).is_err() {
+        if self.tx.send(QueueItem::Single(ev.clone())).is_err() {
             // 只有 worker 已退出才会走到这里（无界 channel 不会满）。释放
             // 事件丢了最致命（远端按键卡住），单独 warn 便于日志定位。
             if ev.is_release() {
@@ -259,6 +381,26 @@ impl InputInjector {
                 tracing::debug!("desktop input worker gone — event dropped");
             }
         }
+    }
+
+    /// 原子串行执行一批输入事件并同步等待完成结果（MCP Computer Use 专用）。
+    ///
+    /// - 整批事件在注入线程内连续执行，不会被并发浏览器鼠标移动插队；
+    /// - 若中间某步失败，仍会继续执行该批后续所有释放事件（KeyUp/MouseUp），
+    ///   绝不遗留卡键/卡鼠标按键；
+    /// - 返回首条失败错误（如 Windows UIPI 拦截）或 `Ok(())`。
+    pub fn execute_batch(
+        &self,
+        events: Vec<InputEvent>,
+        timeout: std::time::Duration,
+    ) -> Result<(), String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(QueueItem::Batch(events, reply_tx))
+            .map_err(|_| "desktop input backend unavailable (worker exited)".to_string())?;
+        reply_rx
+            .recv_timeout(timeout)
+            .map_err(|_| "desktop input execution timed out".to_string())?
     }
 
     /// 注入线程是否还在跑。worker 退出（或后端创建失败）后为 false，调用方
@@ -271,48 +413,41 @@ impl InputInjector {
 /// 队列的消费侧状态（发送侧只持有 [`InputInjector::tx`]）。
 struct QueueShared {
     /// worker 端接收器（只被取出一次）。
-    rx: Mutex<Option<mpsc::Receiver<InputEvent>>>,
+    rx: Mutex<Option<mpsc::Receiver<QueueItem>>>,
     /// worker 已退出（后端不可用 / 线程结束）。
     closed: AtomicBool,
 }
 
 impl QueueShared {
-    /// 取下一条要注入的事件（`None` = 队列关闭，worker 退出）。
+    /// 取下一条要注入的项（`None` = 队列关闭，worker 退出）。
     ///
-    /// 取出一个事件后**只向后看连续的鼠标移动**：连续的 move 只保留最新
-    /// 坐标（积压的旧坐标对远端毫无价值），一遇到非 move 就停手——它成为
-    /// 屏障，不能与前面的 move 换序。屏障事件通过 `lookahead` 交回调用方，
-    /// 在合并后的 move 注入完再处理。
-    ///
-    /// 旧实现在**发送侧**合并 move（共享槽 + 信号），信号未消费时后续 move
-    /// 只覆盖槽，于是 `move(A) down move(B) up` 会被注入成
-    /// `move(B) down up`——在 B 点单击而不是从 A 拖到 B，框选/拖窗口/拖文件
-    /// 全部变坏（MYS-2765 #11 review 退回项）。合并只在连续 move 之间进行。
+    /// 连续的 `Single(MouseMove)` 合并为最新坐标；任何非 move 单条事件或
+    /// `Batch` 都是屏障，绝不越过它们重排。
     fn next(
         &self,
-        rx: &mpsc::Receiver<InputEvent>,
-        lookahead: &mut Option<InputEvent>,
-    ) -> Option<InputEvent> {
+        rx: &mpsc::Receiver<QueueItem>,
+        lookahead: &mut Option<QueueItem>,
+    ) -> Option<QueueItem> {
         // 先取一件：既可能是上一拍留下的屏障事件，也可能是新到达的事件。
         let first = match lookahead.take() {
-            Some(ev) => ev,
+            Some(item) => item,
             None => rx.recv().ok()?,
         };
-        if !first.is_move() {
-            return Some(first);
-        }
+        let mut latest = match first {
+            QueueItem::Single(ev) if ev.is_move() => ev,
+            other => return Some(other),
+        };
         // 连续的 move：只留最新坐标，直到撞上非 move（屏障）或队列暂时空。
-        let mut latest = first;
         loop {
             match rx.try_recv() {
-                Ok(ev) if ev.is_move() => latest = ev,
-                Ok(ev) => {
+                Ok(QueueItem::Single(ev)) if ev.is_move() => latest = ev,
+                Ok(other) => {
                     // 屏障：留到下一拍处理，绝不越过它。
-                    *lookahead = Some(ev);
-                    return Some(latest);
+                    *lookahead = Some(other);
+                    return Some(QueueItem::Single(latest));
                 }
                 // 队列暂时空（或已关闭）：这段连续 move 到此为止。
-                Err(_) => return Some(latest),
+                Err(_) => return Some(QueueItem::Single(latest)),
             }
         }
     }
@@ -322,17 +457,19 @@ impl QueueShared {
     }
 }
 
-/// 注入后端抽象：真实实现是 enigo（平台相关，`!Send`，只能在注入线程里
-/// 活着）；单测用记录型实现验证"哪些事件真的被投递了"。
+/// 注入后端抽象：真实实现是 Windows 原生 SendInput 或非 Windows enigo
+/// （`!Send`，只能在注入线程里活着）；单测用记录型实现验证投递行为。
 trait InjectBackend {
     fn inject(&mut self, ev: &InputEvent) -> Result<(), String>;
 }
 
-/// enigo 后端（X11 XTEST / Windows SendInput）。
+/// enigo 后端（Linux X11 XTEST / macOS）。
+#[cfg(not(windows))]
 struct EnigoBackend {
     enigo: enigo::Enigo,
 }
 
+#[cfg(not(windows))]
 impl InjectBackend for EnigoBackend {
     fn inject(&mut self, ev: &InputEvent) -> Result<(), String> {
         use enigo::{Axis, Coordinate, Direction, Keyboard, Mouse};
@@ -348,12 +485,6 @@ impl InjectBackend for EnigoBackend {
                     self.enigo.button(btn(*button).ok_or("button")?, Direction::Release)?
                 }
                 InputEvent::Scroll { dx, dy } => {
-                    // dy/dx 语义: 正=向下/向右（与浏览器一致; enigo 的
-                    // scroll 单位即"格"——win 侧 1 格=WHEEL_DELTA，X11 侧
-                    // 一次 button click, 无需再取负号）。
-                    // 增量先夹到 ±SCROLL_MAX_CLICKS：enigo 内部对每次 scroll
-                    // 做 `0..length.abs()` 逐格循环，`i32::MIN` 会让它
-                    // panic/空转，异常大值会把注入线程卡死（MYS-2765 #11）。
                     let (dx, dy) = clamp_scroll(*dx, *dy);
                     if dy != 0 {
                         self.enigo.scroll(dy, Axis::Vertical)?;
@@ -363,14 +494,18 @@ impl InjectBackend for EnigoBackend {
                     }
                 }
                 InputEvent::KeyDown { code } => {
-                    if let Some(k) = key_from_code(code) {
-                        self.enigo.key(k, Direction::Press)?;
-                    }
+                    let k = key_from_code(code).ok_or_else(|| format!("unknown key code: {code}"))?;
+                    self.enigo.key(k, Direction::Press)?;
                 }
                 InputEvent::KeyUp { code } => {
-                    if let Some(k) = key_from_code(code) {
-                        self.enigo.key(k, Direction::Release)?;
-                    }
+                    let k = key_from_code(code).ok_or_else(|| format!("unknown key code: {code}"))?;
+                    self.enigo.key(k, Direction::Release)?;
+                }
+                InputEvent::Text { text } => {
+                    self.enigo.text(text)?;
+                }
+                InputEvent::Sleep { ms } => {
+                    std::thread::sleep(std::time::Duration::from_millis((*ms).min(1000)));
                 }
             }
             Ok(())
@@ -379,7 +514,215 @@ impl InjectBackend for EnigoBackend {
     }
 }
 
-/// 注入线程主体：逐事件注入，**单事件失败/panic 互相隔离**——一次注入错误
+/// Windows 原生 `SendInput` 后端（MYS-3622）：
+/// - 鼠标绝对移动使用 `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` + 虚拟桌面物理尺寸
+///   （修复 enigo 0.6 仅用主屏 `SM_CXSCREEN` 且缺 `VIRTUALDESK` 导致的高 DPI / 多屏偏移）；
+/// - 键盘快捷键直接发 `VIRTUAL_KEY` + `MapVirtualKeyW` + `KEYEVENTF_EXTENDEDKEY`
+///   （规避 enigo `VkKeyScanExW` shift 位未掩码的问题）；
+/// - Unicode 文本直接发 `KEYEVENTF_UNICODE`（修复 enigo 对 `\n`/`\t` 双重发送与代理对抬起 bug）。
+#[cfg(windows)]
+mod win_input {
+    use super::{clamp_scroll, win_vk_from_code, windows_virtual_desktop_abs, InjectBackend, InputEvent};
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
+        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+        MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WHEEL_DELTA,
+    };
+
+    pub(super) struct WinSendInputBackend;
+
+    fn send_inputs(inputs: &[INPUT]) -> Result<(), String> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        let sent = unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            )
+        };
+        if sent as usize == inputs.len() {
+            Ok(())
+        } else {
+            let err = unsafe { GetLastError() };
+            Err(format!(
+                "SendInput injected {sent}/{} events (blocked by UIPI / elevated window or secure desktop, err={err})",
+                inputs.len()
+            ))
+        }
+    }
+
+    fn mouse_input(flags: u32, mouse_data: i32, dx: i32, dy: i32) -> INPUT {
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouseData: mouse_data as u32,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
+    fn key_input(flags: u32, vk: u16, scan: u16) -> INPUT {
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: scan,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
+    fn send_vk(vk: u16, extended: bool, up: bool) -> Result<(), String> {
+        let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+        let mut flags = 0u32;
+        if extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if up {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        send_inputs(&[key_input(flags, vk, scan)])
+    }
+
+    fn send_unicode_text(text: &str) -> Result<(), String> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let mut batch: Vec<INPUT> = Vec::with_capacity(64);
+        let mut buf = [0u16; 2];
+        for ch in text.chars() {
+            match ch {
+                '\0' => return Err("text contains NUL byte".to_string()),
+                '\r' => continue,
+                '\n' => {
+                    let scan = unsafe { MapVirtualKeyW(0x0D, MAPVK_VK_TO_VSC) } as u16;
+                    batch.push(key_input(0, 0x0D, scan));
+                    batch.push(key_input(KEYEVENTF_KEYUP, 0x0D, scan));
+                }
+                '\t' => {
+                    let scan = unsafe { MapVirtualKeyW(0x09, MAPVK_VK_TO_VSC) } as u16;
+                    batch.push(key_input(0, 0x09, scan));
+                    batch.push(key_input(KEYEVENTF_KEYUP, 0x09, scan));
+                }
+                c => {
+                    for &unit in c.encode_utf16(&mut buf).iter() {
+                        batch.push(key_input(KEYEVENTF_UNICODE, 0, unit));
+                        batch.push(key_input(KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, unit));
+                    }
+                }
+            }
+            if batch.len() >= 64 {
+                send_inputs(&batch)?;
+                batch.clear();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        if !batch.is_empty() {
+            send_inputs(&batch)?;
+        }
+        Ok(())
+    }
+
+    impl InjectBackend for WinSendInputBackend {
+        fn inject(&mut self, ev: &InputEvent) -> Result<(), String> {
+            match ev {
+                InputEvent::MouseMove { x, y } => {
+                    crate::agent::desktop::capture::enable_dpi_awareness();
+                    let (vx, vy, vw, vh) = unsafe {
+                        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+                        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                        if vw > 0 && vh > 0 {
+                            (vx, vy, vw, vh)
+                        } else {
+                            (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+                        }
+                    };
+                    let (nx, ny) = windows_virtual_desktop_abs(*x, *y, vx, vy, vw, vh)
+                        .ok_or_else(|| format!("invalid virtual desktop metrics ({vw}x{vh})"))?;
+                    let flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+                    send_inputs(&[mouse_input(flags, 0, nx, ny)])
+                }
+                InputEvent::MouseDown { button } => {
+                    let flag = match *button {
+                        0 => MOUSEEVENTF_LEFTDOWN,
+                        1 => MOUSEEVENTF_MIDDLEDOWN,
+                        2 => MOUSEEVENTF_RIGHTDOWN,
+                        b => return Err(format!("invalid mouse button: {b}")),
+                    };
+                    send_inputs(&[mouse_input(flag, 0, 0, 0)])
+                }
+                InputEvent::MouseUp { button } => {
+                    let flag = match *button {
+                        0 => MOUSEEVENTF_LEFTUP,
+                        1 => MOUSEEVENTF_MIDDLEUP,
+                        2 => MOUSEEVENTF_RIGHTUP,
+                        b => return Err(format!("invalid mouse button: {b}")),
+                    };
+                    send_inputs(&[mouse_input(flag, 0, 0, 0)])
+                }
+                InputEvent::Scroll { dx, dy } => {
+                    let (dx, dy) = clamp_scroll(*dx, *dy);
+                    let mut inputs = Vec::with_capacity(2);
+                    if dy != 0 {
+                        inputs.push(mouse_input(
+                            MOUSEEVENTF_WHEEL,
+                            -dy * (WHEEL_DELTA as i32),
+                            0,
+                            0,
+                        ));
+                    }
+                    if dx != 0 {
+                        inputs.push(mouse_input(
+                            MOUSEEVENTF_HWHEEL,
+                            dx * (WHEEL_DELTA as i32),
+                            0,
+                            0,
+                        ));
+                    }
+                    send_inputs(&inputs)
+                }
+                InputEvent::KeyDown { code } => {
+                    let (vk, ext) = win_vk_from_code(code)
+                        .ok_or_else(|| format!("unknown Windows key code: {code}"))?;
+                    send_vk(vk, ext, false)
+                }
+                InputEvent::KeyUp { code } => {
+                    let (vk, ext) = win_vk_from_code(code)
+                        .ok_or_else(|| format!("unknown Windows key code: {code}"))?;
+                    send_vk(vk, ext, true)
+                }
+                InputEvent::Text { text } => send_unicode_text(text),
+                InputEvent::Sleep { ms } => {
+                    std::thread::sleep(std::time::Duration::from_millis((*ms).min(1000)));
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+/// 注入线程主体：逐事件/批次注入，**单事件失败/panic 互相隔离**——一次注入错误
 /// 不能吞掉后续事件（尤其 KeyUp），否则远端照样会卡键。
 fn drive_worker(backend: Result<Box<dyn InjectBackend>, String>, shared: &QueueShared) {
     let mut backend = match backend {
@@ -387,6 +730,14 @@ fn drive_worker(backend: Result<Box<dyn InjectBackend>, String>, shared: &QueueS
         Err(e) => {
             tracing::warn!("{e}");
             // 后端不可用：标记关闭，让 `is_alive()` 为假，调用方可重建。
+            // 顺便排空已入队的 Batch，避免调用方一直等到超时。
+            if let Some(rx) = shared.rx.lock().unwrap().take() {
+                while let Ok(item) = rx.try_recv() {
+                    if let QueueItem::Batch(_, reply) = item {
+                        let _ = reply.send(Err(e.clone()));
+                    }
+                }
+            }
             shared.mark_closed();
             return;
         }
@@ -396,17 +747,55 @@ fn drive_worker(backend: Result<Box<dyn InjectBackend>, String>, shared: &QueueS
         None => return,
     };
     let mut lookahead = None;
-    while let Some(ev) = shared.next(&rx, &mut lookahead) {
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backend.inject(&ev)));
-        match r {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::debug!("input inject failed: {e}"),
-            Err(_) => tracing::warn!("input inject panicked (event skipped, worker continues)"),
+    while let Some(item) = shared.next(&rx, &mut lookahead) {
+        match item {
+            QueueItem::Single(ev) => {
+                let r =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backend.inject(&ev)));
+                match r {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => tracing::debug!("input inject failed: {e}"),
+                    Err(_) => {
+                        tracing::warn!("input inject panicked (event skipped, worker continues)")
+                    }
+                }
+            }
+            QueueItem::Batch(events, reply) => {
+                let mut first_err: Option<String> = None;
+                for ev in &events {
+                    // 一旦批次中途出错，跳过剩余按下/移动/延时，但仍执行所有释放事件，
+                    // 防止远端按键或鼠标按钮被永久按住。
+                    if first_err.is_some() && !ev.is_release() {
+                        continue;
+                    }
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.inject(ev)
+                    }));
+                    match r {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                        Err(_) => {
+                            if first_err.is_none() {
+                                first_err = Some("input inject panicked".to_string());
+                            }
+                        }
+                    }
+                }
+                let _ = reply.send(match first_err {
+                    None => Ok(()),
+                    Some(e) => Err(e),
+                });
+            }
         }
     }
     shared.mark_closed();
 }
 
+#[cfg(not(windows))]
 fn btn(b: u8) -> Option<enigo::Button> {
     match b {
         0 => Some(enigo::Button::Left),
@@ -726,5 +1115,104 @@ mod tests {
             inj.send(InputEvent::MouseMove { x: 1, y: 1 });
         }
         inj.send(InputEvent::KeyUp { code: "KeyA".into() });
+    }
+
+    /// 穷举验证 Windows 虚拟桌面归一化公式在单屏（1920x1080/1536x864/3840x2160）
+    /// 与多屏负原点（-1920..1920）下的逐像素零偏移。
+    #[test]
+    fn test_windows_virtual_desktop_abs_zero_offset_exhaustive() {
+        for (vx, vy, vw, vh) in [
+            (0, 0, 1920, 1080),
+            (0, 0, 1536, 864),
+            (0, 0, 2560, 1440),
+            (0, 0, 3840, 2160),
+            (-1920, 0, 3840, 1080),
+            (0, -1080, 1920, 2160),
+        ] {
+            for px in vx..(vx + vw) {
+                let (nx, _) = windows_virtual_desktop_abs(px, vy, vx, vy, vw, vh).unwrap();
+                let back_shift = vx + ((nx as i64 * vw as i64) >> 16) as i32;
+                let back_round =
+                    vx + ((nx as f64) * ((vw - 1) as f64) / 65535.0).round() as i32;
+                assert_eq!(back_shift, px, "shift mismatch at px={px} for vw={vw}");
+                assert_eq!(back_round, px, "round mismatch at px={px} for vw={vw}");
+            }
+            for py in vy..(vy + vh) {
+                let (_, ny) = windows_virtual_desktop_abs(vx, py, vx, vy, vw, vh).unwrap();
+                let back_shift = vy + ((ny as i64 * vh as i64) >> 16) as i32;
+                let back_round =
+                    vy + ((ny as f64) * ((vh - 1) as f64) / 65535.0).round() as i32;
+                assert_eq!(back_shift, py, "shift mismatch at py={py} for vh={vh}");
+                assert_eq!(back_round, py, "round mismatch at py={py} for vh={vh}");
+            }
+        }
+        assert!(windows_virtual_desktop_abs(0, 0, 0, 0, 0, 1080).is_none());
+        assert!(windows_virtual_desktop_abs(0, 0, 0, 0, 1920, -1).is_none());
+    }
+
+    #[test]
+    fn test_win_vk_from_code_covers_shortcuts_and_navigation() {
+        assert_eq!(win_vk_from_code("KeyC"), Some((0x43, false)));
+        assert_eq!(win_vk_from_code("KeyR"), Some((0x52, false)));
+        assert_eq!(win_vk_from_code("Digit0"), Some((0x30, false)));
+        assert_eq!(win_vk_from_code("ControlLeft"), Some((0xA2, false)));
+        assert_eq!(win_vk_from_code("ControlRight"), Some((0xA3, true)));
+        assert_eq!(win_vk_from_code("AltLeft"), Some((0xA4, false)));
+        assert_eq!(win_vk_from_code("MetaLeft"), Some((0x5B, true)));
+        assert_eq!(win_vk_from_code("Tab"), Some((0x09, false)));
+        assert_eq!(win_vk_from_code("Enter"), Some((0x0D, false)));
+        assert_eq!(win_vk_from_code("ArrowDown"), Some((0x28, true)));
+        assert_eq!(win_vk_from_code("PrintScreen"), Some((0x2C, true)));
+        assert_eq!(win_vk_from_code("F12"), Some((0x7B, false)));
+        assert_eq!(win_vk_from_code("BogusKey"), None);
+    }
+
+    /// 批次失败时仍必须释放此前按下的修饰键/鼠标键，避免远端卡键。
+    #[test]
+    fn test_execute_batch_releases_keys_on_mid_batch_error() {
+        struct FailOnKeyC {
+            seen: Arc<Mutex<Vec<InputEvent>>>,
+        }
+        impl InjectBackend for FailOnKeyC {
+            fn inject(&mut self, ev: &InputEvent) -> Result<(), String> {
+                self.seen.lock().unwrap().push(ev.clone());
+                if matches!(ev, InputEvent::KeyDown { code } if code == "KeyC") {
+                    return Err("uipi blocked".into());
+                }
+                Ok(())
+            }
+        }
+        let (inj, queue) = InputInjector::with_queue();
+        let seen: Arc<Mutex<Vec<InputEvent>>> = Default::default();
+        let seen2 = seen.clone();
+        let (gate, handle) =
+            spawn_gated_worker(queue, move || Box::new(FailOnKeyC { seen: seen2 }));
+        open_gate(&gate);
+
+        let res = inj.execute_batch(
+            vec![
+                InputEvent::KeyDown { code: "ControlLeft".into() },
+                InputEvent::KeyDown { code: "KeyC".into() },
+                InputEvent::Sleep { ms: 10 },
+                InputEvent::KeyUp { code: "KeyC".into() },
+                InputEvent::KeyUp { code: "ControlLeft".into() },
+            ],
+            std::time::Duration::from_secs(2),
+        );
+        drop(inj);
+        handle.join().unwrap();
+
+        assert_eq!(res.unwrap_err(), "uipi blocked");
+        let got = seen.lock().unwrap().clone();
+        assert_eq!(
+            got,
+            vec![
+                InputEvent::KeyDown { code: "ControlLeft".into() },
+                InputEvent::KeyDown { code: "KeyC".into() },
+                InputEvent::KeyUp { code: "KeyC".into() },
+                InputEvent::KeyUp { code: "ControlLeft".into() },
+            ],
+            "失败后跳过 Sleep，但必须继续执行所有 KeyUp 防止卡键: {got:?}"
+        );
     }
 }

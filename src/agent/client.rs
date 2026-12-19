@@ -238,6 +238,8 @@ fn build_capabilities() -> Vec<String> {
     ] {
         caps.push(f.to_string());
     }
+    #[cfg(feature = "desktop")]
+    caps.push(crate::proto::CAP_DESKTOP_MCP.to_string());
     caps
 }
 

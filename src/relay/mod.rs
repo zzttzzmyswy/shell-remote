@@ -2685,7 +2685,13 @@ pub async fn start(
             "/agent/session/send",
             axum::routing::post(ws::browser_send_handler),
         )
-        .route("/agent/send", axum::routing::post(ws::agent_send_handler))
+        .route(
+            "/agent/send",
+            axum::routing::post(ws::agent_send_handler)
+                // Computer Use 按需截屏（如 1080p/4K 无损 PNG base64）可能超过 axum 默认 2 MiB，
+                // 放宽至 32 MiB 同时保持有界防 OOM DoS。
+                .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route("/agent/ws/send", axum::routing::get(ws::agent_ws_send_handler))
         .route("/agent/events", get(ws::agent_events_handler))
         .route(

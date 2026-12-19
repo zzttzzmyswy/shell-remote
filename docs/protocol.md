@@ -63,6 +63,7 @@ agent → relay（注册消息的 `capabilities` 数组，构建于
 | `backend:wayland` | linux + `wayland` feature + `WAYLAND_DISPLAY` 可达 |
 | `backend:gdi` / `backend:dxgi` | `target_os = "windows"` |
 | `desktop:gray` / `desktop:quality` / `desktop:clipboard` / `desktop:cursor` / `desktop:test-delay` | 恒声明 |
+| `desktop:mcp-v1` | 编译 `desktop` feature（`crate::proto::CAP_DESKTOP_MCP`，支持 Computer Use MCP 桌面操控） |
 
 relay → agent（注册响应的 `relay_capabilities` 数组，常量
 `src/proto/mod.rs:39` `RELAY_CAPABILITIES`）：
@@ -196,7 +197,7 @@ agent 侧解析在 `src/agent/client.rs:371` `parse_register_handshake`：
 `desktop:p2p-state`，导致每条 P2P 信令都白打一条 unknown 日志。
 
 **agent → relay**：`ping`、`agent:upgrade_progress`、`terminal:output`、
-`fs:result`、`fs:mkdir`、`mcp:result`、`mcp:exec_result`、`session:users`、
+`fs:result`、`fs:mkdir`、`mcp:result`、`mcp:exec_result`、`mcp:desktop_result`、`session:users`、
 `session:tab_list`、`session:tab_switched`、`desktop:video`、`desktop:started`、
 `desktop:stopped`、`desktop:error`、`desktop:capabilities`、`desktop:uplink`、
 `desktop:clipboard`、`desktop:qos-ack`、`desktop:cmd-ack`、`desktop:cursor`、
@@ -208,7 +209,7 @@ agent 侧解析在 `src/agent/client.rs:371` `parse_register_handshake`：
 `session:leave`、`session:tab_switch`、`session:tab_create`、`session:tab_close`、
 `fs:list`、`fs:read`、`fs:read_cancel`、`fs:write`、`fs:upload`、`fs:delete`、
 `fs:rename`、`fs:mkdir`、`mcp:exec`、`mcp:exec_start`、`mcp:exec_input`、
-`mcp:exec_close`、`mcp:exec_list`、`desktop:start`、`desktop:stop`、
+`mcp:exec_close`、`mcp:exec_list`、`mcp:desktop`、`desktop:start`、`desktop:stop`、
 `desktop:codec`、`desktop:quality`、`desktop:bitrate`、`desktop:gray`、
 `desktop:reqkey`、`desktop:test-delay`、`desktop:mouse`、`desktop:key`、
 `desktop:clipboard:get`、`desktop:clipboard:set`、`desktop:select-display`、

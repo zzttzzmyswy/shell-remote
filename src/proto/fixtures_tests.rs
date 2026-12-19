@@ -945,6 +945,7 @@ fn test_replay_relay_to_agent_payloads_are_consumable() {
                 "mcp:exec_input" => &["exec_id", "data_b64"],
                 "mcp:exec_close" => &["exec_id"],
                 "mcp:exec_list" => &[],
+                "mcp:desktop" => &["op", "_mcp_request_id"],
                 "desktop:start" | "desktop:stop" | "desktop:reqkey" => &[],
                 "desktop:codec" => &["codec"],
                 "desktop:quality" => &["quality"],

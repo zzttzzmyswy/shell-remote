@@ -857,7 +857,10 @@ pub async fn route_agent_message(state: &Arc<SharedState>, session_id: &str, tex
         }
 
         // MCP oneshot
-        if proto_msg.msg_type == "mcp:result" || proto_msg.msg_type == "mcp:exec_result" {
+        if proto_msg.msg_type == "mcp:result"
+            || proto_msg.msg_type == "mcp:exec_result"
+            || proto_msg.msg_type == "mcp:desktop_result"
+        {
             if let Some(request_id) = proto_msg
                 .payload
                 .get("_mcp_request_id")
@@ -865,7 +868,9 @@ pub async fn route_agent_message(state: &Arc<SharedState>, session_id: &str, tex
             {
                 let mut pending = state.pending_mcp.write().await;
                 if let Some((_sid, tx)) = pending.remove(request_id) {
-                    let result_text = if proto_msg.msg_type == "mcp:exec_result" {
+                    let result_text = if proto_msg.msg_type == "mcp:exec_result"
+                        || proto_msg.msg_type == "mcp:desktop_result"
+                    {
                         serde_json::to_string(&proto_msg.payload).unwrap_or_default()
                     } else {
                         serde_json::to_string(&json!({

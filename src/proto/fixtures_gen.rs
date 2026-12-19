@@ -271,6 +271,33 @@ pub fn agent_to_relay_v1() -> Vec<Fixture> {
             }
         })),
     ));
+    // 源：`agent/mod.rs` `"mcp:desktop"` 分支（Computer Use MCP 回包）。
+    out.push((
+        fixture_filename("mcp:desktop_result", None),
+        FixtureBody::Json(json!({
+            "type": "mcp:desktop_result",
+            "session_id": sid,
+            "payload": {
+                "ok": true,
+                "data": {
+                    "monitors": [
+                        {
+                            "index": 0,
+                            "name": "\\\\.\\DISPLAY2",
+                            "width": 1920,
+                            "height": 1080,
+                            "x": 0,
+                            "y": 0,
+                            "is_primary": true,
+                            "dpi_scale": 1.25
+                        }
+                    ],
+                    "primary_index": 0
+                },
+                "_mcp_request_id": "req-desktop-1"
+            }
+        })),
+    ));
 
     // ── 会话状态 ──────────────────────────────────────────────────
     // 源：`relay/ws.rs` 浏览器 join/leave 广播（`{count}`）。
@@ -876,6 +903,15 @@ pub fn relay_to_agent_v1() -> Vec<Fixture> {
             "type": "mcp:exec_list",
             "session_id": sid,
             "payload": {"_mcp_request_id": "req-exec-4"}
+        })),
+    ));
+    // 源：`relay/mcp.rs` Computer Use MCP 桌面操控请求（monitors / screenshot / mouse / key / type）。
+    out.push((
+        fixture_filename("mcp:desktop", None),
+        FixtureBody::Json(json!({
+            "type": "mcp:desktop",
+            "session_id": sid,
+            "payload": {"op": "monitors", "_mcp_request_id": "req-desktop-1"}
         })),
     ));
 

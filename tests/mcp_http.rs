@@ -268,3 +268,177 @@ async fn legacy_sse_and_shared_quota() {
     }
     assert_eq!(r.post(ping).await.status(), 429);
 }
+
+#[tokio::test]
+async fn computer_use_tools_and_large_screenshot_over_http() {
+    let r = Relay::start().await;
+    let origin = r.url.strip_suffix("/agent/mcp").unwrap().to_string();
+
+    // 1. tools/list exposes all 6 tools (shell_remote + 5 desktop_* tools)
+    let list = rpc(r
+        .post(json!({"jsonrpc":"2.0","id":"l1","method":"tools/list"}))
+        .await)
+    .await;
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "shell_remote",
+            "desktop_monitors",
+            "desktop_screenshot",
+            "desktop_mouse",
+            "desktop_key",
+            "desktop_type"
+        ]
+    );
+
+    // 2. Register a synthetic agent with desktop:mcp-v1 + both rw/ro tokens
+    let reg_resp = r
+        .client
+        .post(format!("{origin}/agent/send"))
+        .header("authorization", "Bearer test-password")
+        .json(&json!({
+            "type": "agent:register",
+            "token_type": "both",
+            "session_id": "cuhttp01",
+            "protocol_version": 1,
+            "agent_version": env!("CARGO_PKG_VERSION"),
+            "capabilities": ["desktop:mcp-v1"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_resp.status(), 200);
+    let reg: Value = reg_resp.json().await.unwrap();
+    let tokens = reg["payload"]["tokens"].as_array().unwrap();
+    let rw_token = tokens
+        .iter()
+        .find(|t| t["permission"] == "rw")
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ro_token = tokens
+        .iter()
+        .find(|t| t["permission"] == "ro")
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Connect agent SSE so agent_broadcast has an active agent channel
+    let mut agent_sse = r
+        .client
+        .get(format!("{origin}/agent/events?session=cuhttp01"))
+        .header("x-sr-agent-token", &rw_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(agent_sse.status(), 200);
+
+    // 3. Read-only token rejects desktop_mouse (-32002)
+    let ro_mouse = rpc(r
+        .post(json!({
+            "jsonrpc": "2.0",
+            "id": "m_ro",
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_mouse",
+                "arguments": {"token": &ro_token, "action": "click", "x": 100, "y": 100}
+            }
+        }))
+        .await)
+    .await;
+    assert_eq!(ro_mouse["error"]["code"], -32002);
+
+    // 4. Read-only token calls desktop_screenshot; agent returns >2.5 MiB base64 payload
+    //    over POST /agent/send (verifying DefaultBodyLimit > 2 MiB!).
+    let client_shot = r.client.clone();
+    let mcp_url = r.url.clone();
+    let ro_tok_clone = ro_token.clone();
+    let shot_task = tokio::spawn(async move {
+        client_shot
+            .post(&mcp_url)
+            .header("x-auth", "test-password")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": "shot_big",
+                "method": "tools/call",
+                "params": {
+                    "name": "desktop_screenshot",
+                    "arguments": {"token": ro_tok_clone, "format": "png"}
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+    });
+
+    // Read the mcp:desktop command pushed down to the agent SSE
+    let mut req_id = String::new();
+    for _ in 0..5 {
+        let ev = next_event(&mut agent_sse).await;
+        if let Some(data_line) = ev.lines().find_map(|l| l.strip_prefix("data: ")) {
+            if let Ok(v) = serde_json::from_str::<Value>(data_line) {
+                if v["type"] == "mcp:desktop" {
+                    assert_eq!(v["payload"]["op"], "screenshot");
+                    assert!(v["payload"].get("token").is_none());
+                    req_id = v["payload"]["_mcp_request_id"].as_str().unwrap().to_string();
+                    break;
+                }
+            }
+        }
+    }
+    assert!(!req_id.is_empty(), "agent must receive mcp:desktop screenshot");
+
+    let big_b64 = "A".repeat(2_800_000); // > axum's default 2 MiB limit
+    let post_res = r
+        .client
+        .post(format!("{origin}/agent/send"))
+        .header("x-sr-agent-token", &rw_token)
+        .json(&json!({
+            "type": "mcp:desktop_result",
+            "session_id": "cuhttp01",
+            "payload": {
+                "_mcp_request_id": req_id,
+                "ok": true,
+                "data": {
+                    "image_base64": big_b64,
+                    "mime_type": "image/png",
+                    "format": "png",
+                    "bytes": 2_100_000,
+                    "physical_width": 1920,
+                    "physical_height": 1080,
+                    "image_width": 1920,
+                    "image_height": 1080,
+                    "scale_x": 1.0,
+                    "scale_y": 1.0,
+                    "dpi_scale": 1.25
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        post_res.status(),
+        200,
+        "/agent/send must accept >2 MiB screenshot payload without 413"
+    );
+
+    let shot_http = shot_task.await.unwrap();
+    let shot_rpc = rpc(shot_http).await;
+    let content = shot_rpc["result"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[0]["type"], "image");
+    assert_eq!(content[0]["mimeType"], "image/png");
+    assert_eq!(content[0]["data"].as_str().unwrap().len(), 2_800_000);
+    let meta: Value = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(meta["physical_width"], 1920);
+    assert_eq!(meta["dpi_scale"], 1.25);
+}

@@ -2945,6 +2945,100 @@ async fn run_session(
                                     out.control(resp).await;
                                 }
 
+                                #[cfg(feature = "desktop")]
+                                "mcp:desktop" => {
+                                    let op = msg.payload["op"].as_str().unwrap_or("").to_string();
+                                    let summary = match op.as_str() {
+                                        "monitors" => String::new(),
+                                        "screenshot" => format!(
+                                            "format={}",
+                                            msg.payload["format"].as_str().unwrap_or("jpeg")
+                                        ),
+                                        "mouse" => format!(
+                                            "action={}",
+                                            msg.payload["action"].as_str().unwrap_or("")
+                                        ),
+                                        // 安全护栏：绝不把敏感键入文本或原始按键明文写入命令日志。
+                                        "key" => format!(
+                                            "action={} repeat={}",
+                                            msg.payload["action"].as_str().unwrap_or("tap"),
+                                            msg.payload["repeat"].as_u64().unwrap_or(1)
+                                        ),
+                                        "type" => format!(
+                                            "method={} chars={}",
+                                            msg.payload["method"].as_str().unwrap_or("auto"),
+                                            msg.payload["text"]
+                                                .as_str()
+                                                .map(|s| s.chars().count())
+                                                .unwrap_or(0)
+                                        ),
+                                        _ => String::new(),
+                                    };
+                                    cmd_log::log_mcp_desktop(&client.session_id, &op, &summary);
+                                    let mcp_request_id = msg.payload["_mcp_request_id"]
+                                        .as_str()
+                                        .map(|s| s.to_string());
+                                    let payload_in = msg.payload.clone();
+                                    let desktop_handle = desktop.clone();
+                                    let http = client.http_client().clone();
+                                    let send_url = client.send_url().to_string();
+                                    let agent_token = client.agent_token();
+                                    let session_id = client.session_id.clone();
+                                    // 独立 task 执行并直走 post_json_text：大图截屏与拖拽不会阻塞主循环、
+                                    // 终端输出或心跳，且避免把多 MB base64 二次解析进 Value。
+                                    tokio::spawn(async move {
+                                        let mut result =
+                                            desktop_handle.handle_mcp_desktop(&payload_in).await;
+                                        if let (
+                                            Some(req_id),
+                                            serde_json::Value::Object(ref mut map),
+                                        ) = (mcp_request_id, &mut result)
+                                        {
+                                            map.insert(
+                                                "_mcp_request_id".to_string(),
+                                                serde_json::Value::String(req_id),
+                                            );
+                                        }
+                                        let resp = Message {
+                                            msg_type: "mcp:desktop_result".to_string(),
+                                            session_id,
+                                            payload: result,
+                                        };
+                                        if let Ok(text) = serde_json::to_string(&resp) {
+                                            post_json_text(&http, &send_url, &agent_token, text)
+                                                .await;
+                                        }
+                                    });
+                                }
+
+                                #[cfg(not(feature = "desktop"))]
+                                "mcp:desktop" => {
+                                    let mcp_request_id = msg.payload["_mcp_request_id"]
+                                        .as_str()
+                                        .map(|s| s.to_string());
+                                    let mut payload = serde_json::json!({
+                                        "ok": false,
+                                        "code": "DESKTOP_UNAVAILABLE",
+                                        "error": "Desktop control is not available on this agent (lean CLI build without desktop support; run `shell-remote-ui` for Computer Use)."
+                                    });
+                                    if let (
+                                        Some(req_id),
+                                        serde_json::Value::Object(ref mut map),
+                                    ) = (mcp_request_id, &mut payload)
+                                    {
+                                        map.insert(
+                                            "_mcp_request_id".to_string(),
+                                            serde_json::Value::String(req_id),
+                                        );
+                                    }
+                                    let resp = Message {
+                                        msg_type: "mcp:desktop_result".to_string(),
+                                        session_id: client.session_id.clone(),
+                                        payload,
+                                    };
+                                    out.control(resp).await;
+                                }
+
                                 "session:join" => {
                                     let user_id = msg.payload["user_id"].as_str().unwrap_or("");
                                     let perm = msg.payload["permission"].as_str().unwrap_or("");

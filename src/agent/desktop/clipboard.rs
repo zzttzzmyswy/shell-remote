@@ -23,10 +23,12 @@
 use std::sync::mpsc;
 
 pub enum ClipCmd {
-    /// Set the local (remote-machine) clipboard to `text`.
+    /// Set the local (remote-machine) clipboard to `text` (fire-and-forget).
     Set(String),
+    /// Set the local clipboard and report the result back synchronously.
+    SetSync(String, mpsc::Sender<Result<(), String>>),
     /// Read the local clipboard; the result is sent back on `reply`.
-    Get(mpsc::Sender<String>),
+    Get(mpsc::Sender<Result<String, String>>),
 }
 
 /// Handle to the clipboard worker thread.
@@ -51,10 +53,27 @@ impl ClipboardSync {
         let _ = self.tx.try_send(ClipCmd::Set(text));
     }
 
-    pub fn get(&self) -> Option<String> {
+    /// Synchronously set clipboard text and wait for completion / error.
+    pub fn set_sync(&self, text: String) -> Result<(), String> {
         let (tx, rx) = mpsc::channel();
-        self.tx.try_send(ClipCmd::Get(tx)).ok()?;
-        rx.recv_timeout(std::time::Duration::from_secs(2)).ok()
+        self.tx
+            .try_send(ClipCmd::SetSync(text, tx))
+            .map_err(|_| "clipboard worker busy or unavailable".to_string())?;
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|_| "clipboard set timed out".to_string())?
+    }
+
+    pub fn get(&self) -> Option<String> {
+        self.get_result().ok()
+    }
+
+    pub fn get_result(&self) -> Result<String, String> {
+        let (tx, rx) = mpsc::channel();
+        self.tx
+            .try_send(ClipCmd::Get(tx))
+            .map_err(|_| "clipboard worker busy or unavailable".to_string())?;
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|_| "clipboard get timed out".to_string())?
     }
 }
 
@@ -66,8 +85,11 @@ fn worker(rx: mpsc::Receiver<ClipCmd>) {
                     tracing::debug!("clipboard set failed: {e}");
                 }
             }
+            ClipCmd::SetSync(text, reply) => {
+                let _ = reply.send(set_clipboard(&text));
+            }
             ClipCmd::Get(reply) => {
-                let _ = reply.send(get_clipboard().unwrap_or_default());
+                let _ = reply.send(get_clipboard());
             }
         }
     }
@@ -122,12 +144,15 @@ fn get_clipboard() -> Result<String, String> {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, GetClipboardData, OpenClipboard,
     };
-    use windows_sys::Win32::System::Memory::GlobalLock;
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
     use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 
     unsafe {
         if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return Err("OpenClipboard failed".into());
+            return Err(format!(
+                "OpenClipboard failed (err={})",
+                windows_sys::Win32::Foundation::GetLastError()
+            ));
         }
         let result = (|| {
             let h = GetClipboardData(CF_UNICODETEXT as u32);
@@ -148,6 +173,7 @@ fn get_clipboard() -> Result<String, String> {
                 out.push(ch);
                 p = p.add(1);
             }
+            let _ = GlobalUnlock(h as _);
             Ok(String::from_utf16_lossy(&out))
         })();
         let _ = CloseClipboard();

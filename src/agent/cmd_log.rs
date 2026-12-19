@@ -119,6 +119,20 @@ pub fn format_mcp_stdin(session: &str, exec_id: &str, data: &[u8]) -> String {
     )
 }
 
+pub fn format_mcp_desktop(session: &str, op: &str, summary: &str) -> String {
+    if summary.is_empty() {
+        format!("{}sess={}  op={}", head("MCP", "desktop"), session, op)
+    } else {
+        format!(
+            "{}sess={}  op={}  {}",
+            head("MCP", "desktop"),
+            session,
+            op,
+            escape_cmd(summary)
+        )
+    }
+}
+
 pub fn format_web_cmd(session: &str, tab_id: &str, approx: bool, line: &str) -> String {
     format!(
         "{}sess={}  tab={}  $ {}",
@@ -158,6 +172,13 @@ pub fn log_mcp_stdin(session: &str, exec_id: &str, data: &[u8]) {
         return;
     }
     tracing::info!(target: "cmd", "{}", format_mcp_stdin(session, exec_id, data));
+}
+
+pub fn log_mcp_desktop(session: &str, op: &str, summary: &str) {
+    if !enabled() {
+        return;
+    }
+    tracing::info!(target: "cmd", "{}", format_mcp_desktop(session, op, summary));
 }
 
 pub fn log_web_cmd(session: &str, tab_id: &str, approx: bool, line: &str) {
