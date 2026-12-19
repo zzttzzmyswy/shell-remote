@@ -1,0 +1,8 @@
+{
+  "payload": {
+    "_mcp_request_id": "req-desktop-1",
+    "op": "monitors"
+  },
+  "session_id": "goldensession1",
+  "type": "mcp:desktop"
+}

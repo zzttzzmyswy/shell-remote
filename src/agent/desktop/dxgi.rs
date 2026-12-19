@@ -21,7 +21,8 @@
 #![cfg(windows)]
 
 use super::capture::{
-    classify_dxgi_error, Frame, FrameSource, MonitorInfo, CaptureRecovery,
+    classify_dxgi_error, enable_dpi_awareness, enrich_capture_error, query_monitor_meta_by_point,
+    CaptureRecovery, Frame, FrameSource, MonitorInfo,
 };
 
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP};
@@ -75,6 +76,7 @@ impl std::fmt::Display for DxgiError {
 /// 上报的显示器数组下标与 `open_at(idx)` 的选屏序号**同源一致**
 /// （MYS-2765 #9）。
 pub(crate) fn enumerate_outputs() -> Vec<(u32, u32, IDXGIAdapter1, IDXGIOutput1, DXGI_OUTPUT_DESC)> {
+    enable_dpi_awareness();
     let mut out = Vec::new();
     let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
         return out;
@@ -85,7 +87,13 @@ pub(crate) fn enumerate_outputs() -> Vec<(u32, u32, IDXGIAdapter1, IDXGIOutput1,
         while let Ok(o) = unsafe { a.EnumOutputs(oi) } {
             if let Ok(o1) = o.cast::<IDXGIOutput1>() {
                 if let Ok(desc) = unsafe { o.GetDesc() } {
-                    out.push((ai, oi, a.clone(), o1, desc));
+                    // 过滤未挂载到交互桌面的虚拟输出（如未启用的 QEMU VGA / 虚拟屏），
+                    // 避免干扰真实主屏序号与拓扑（MYS-3622 Win10 多适配器实测）。
+                    let w = desc.DesktopCoordinates.right - desc.DesktopCoordinates.left;
+                    let h = desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top;
+                    if desc.AttachedToDesktop.as_bool() && w > 0 && h > 0 {
+                        out.push((ai, oi, a.clone(), o1, desc));
+                    }
                 }
             }
             oi += 1;
@@ -116,12 +124,23 @@ fn desc_to_monitor_name(desc: &DXGI_OUTPUT_DESC, ai: u32, oi: u32) -> String {
 pub(crate) fn list_monitors_static() -> Vec<MonitorInfo> {
     enumerate_outputs()
         .into_iter()
-        .map(|(ai, oi, _a, _o1, desc)| MonitorInfo {
-            name: desc_to_monitor_name(&desc, ai, oi),
-            width: (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(0) as u32,
-            height: (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(0) as u32,
-            x: desc.DesktopCoordinates.left,
-            y: desc.DesktopCoordinates.top,
+        .map(|(ai, oi, _a, _o1, desc)| {
+            let x = desc.DesktopCoordinates.left;
+            let y = desc.DesktopCoordinates.top;
+            let width = (desc.DesktopCoordinates.right - x).max(0) as u32;
+            let height = (desc.DesktopCoordinates.bottom - y).max(0) as u32;
+            let probe_x = x.saturating_add((width / 2).min(i32::MAX as u32) as i32);
+            let probe_y = y.saturating_add((height / 2).min(i32::MAX as u32) as i32);
+            let (is_primary, dpi_scale) = query_monitor_meta_by_point(probe_x, probe_y);
+            MonitorInfo {
+                name: desc_to_monitor_name(&desc, ai, oi),
+                width,
+                height,
+                x,
+                y,
+                is_primary,
+                dpi_scale,
+            }
         })
         .collect()
 }
@@ -145,6 +164,9 @@ pub struct DxgiSource {
     staging: ID3D11Texture2D,
     /// 上一帧（静止桌面 WAIT_TIMEOUT 时复用）。
     last_frame: Vec<u8>,
+    /// `open_verified_at` 已经验证并捕获到的首帧尚未被 `next_frame()` 消费时为 true，
+    /// 使首次按需截屏/开流 0ms 返回该帧而不必再空等 200ms。
+    has_unconsumed_initial: bool,
     /// 所选输出在虚拟桌面坐标系中的原点（`DesktopCoordinates.left/top`），
     /// 供 `FrameSource::origin()` 给鼠标注入做坐标补偿（MYS-2765 #10）。
     origin_x: i32,
@@ -176,7 +198,9 @@ impl DxgiSource {
         let (_, _, adapter, output1, desc) = outputs
             .into_iter()
             .nth(index)
-            .ok_or_else(|| format!("no DXGI output #{index} (only {total} outputs)"))?;
+            .ok_or_else(|| {
+                enrich_capture_error(format!("no DXGI output #{index} (only {total} outputs)"))
+            })?;
         // 原点来自输出描述（DesktopCoordinates），鼠标注入要用它做补偿。
         let (origin_x, origin_y) = (desc.DesktopCoordinates.left, desc.DesktopCoordinates.top);
 
@@ -233,10 +257,10 @@ impl DxgiSource {
         // 3. DuplicateOutput.
         let duplication: IDXGIOutputDuplication =
             output1.DuplicateOutput(&device).map_err(|e| {
-                format!(
+                enrich_capture_error(format!(
                     "DuplicateOutput: {e} (RDP session or secure desktop? \
                      GDI fallback available via --desktop-capture gdi)"
-                )
+                ))
             })?;
 
         // 4. Size comes from the duplication desc.
@@ -282,6 +306,7 @@ impl DxgiSource {
             duplication,
             staging,
             last_frame: Vec::new(),
+            has_unconsumed_initial: false,
             origin_x,
             origin_y,
         })
@@ -300,21 +325,40 @@ impl DxgiSource {
     /// 判定 ACCESS_LOST/DEVICE_REMOVED/DEVICE_RESET 并重建——不再靠
     /// `Display` 字符串（本地化后是 `消息 (0x887A0026)`，永不匹配常量名）。
     unsafe fn capture_once(&mut self, timeout_ms: u32) -> Result<Vec<u8>, DxgiError> {
-        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-        let mut resource: Option<IDXGIResource> = None;
-        match self
-            .duplication
-            .AcquireNextFrame(timeout_ms, &mut info, &mut resource)
-        {
-            Ok(()) => {}
-            Err(e) => {
-                // 超时不是错误：静止桌面在这个窗口里没有新帧。
-                return match classify_dxgi_error(e.code().0) {
-                    CaptureRecovery::WaitTimeout => Ok(Vec::new()),
-                    _ => Err(DxgiError::hr(&e, "AcquireNextFrame")),
-                };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
+        let require_present = self.last_frame.is_empty();
+        let resource = loop {
+            let rem_ms = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis()
+                .min(u32::MAX as u128) as u32;
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut res: Option<IDXGIResource> = None;
+            match self
+                .duplication
+                .AcquireNextFrame(rem_ms, &mut info, &mut res)
+            {
+                Ok(()) => {
+                    // 首帧尚无像素缓存时，若 DWM 仅上报光标元数据（LastPresentTime == 0）
+                    // 说明纹理尚未合成画面，直接拷会拿到全黑帧；释放并继续等待真实画面。
+                    if require_present && info.LastPresentTime == 0 {
+                        let _ = self.duplication.ReleaseFrame();
+                        if std::time::Instant::now() >= deadline {
+                            return Ok(Vec::new());
+                        }
+                        continue;
+                    }
+                    break res;
+                }
+                Err(e) => {
+                    // 超时不是错误：静止桌面在这个窗口里没有新帧。
+                    return match classify_dxgi_error(e.code().0) {
+                        CaptureRecovery::WaitTimeout => Ok(Vec::new()),
+                        _ => Err(DxgiError::hr(&e, "AcquireNextFrame")),
+                    };
+                }
             }
-        }
+        };
         let resource =
             resource.ok_or_else(|| DxgiError::other("AcquireNextFrame returned no resource"))?;
         let tex: ID3D11Texture2D = resource
@@ -367,6 +411,7 @@ impl DxgiSource {
             );
         }
         s.last_frame = first;
+        s.has_unconsumed_initial = true;
         Ok(s)
     }
 }
@@ -382,6 +427,14 @@ impl FrameSource for DxgiSource {
     }
 
     fn next_frame(&mut self) -> Result<Frame, String> {
+        if self.has_unconsumed_initial && !self.last_frame.is_empty() {
+            self.has_unconsumed_initial = false;
+            return Ok(Frame {
+                bgra: self.last_frame.clone(),
+                width: self.width,
+                height: self.height,
+            });
+        }
         unsafe {
             match self.capture_once(200) {
                 // Empty vec = WAIT_TIMEOUT（静止桌面）: 复用上一帧, 编码时钟

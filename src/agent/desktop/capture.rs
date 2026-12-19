@@ -23,14 +23,293 @@ pub struct Frame {
     pub height: usize,
 }
 
-/// 一台远端显示器（X11 RANDR 输出）：名称 + 分辨率 + 偏移（桌面坐标系）。
-#[derive(Clone, Debug)]
+/// 一台远端显示器（X11 RANDR / Windows DXGI / GDI 输出）：名称 + 物理分辨率 + 偏移 + 主屏与 DPI 缩放。
+#[derive(Clone, Debug, PartialEq)]
 pub struct MonitorInfo {
     pub name: String,
     pub width: u32,
     pub height: u32,
     pub x: i32,
     pub y: i32,
+    /// 是否为主显示器（Windows `MONITORINFOF_PRIMARY` / X11 RANDR Primary）。
+    pub is_primary: bool,
+    /// 系统 DPI 缩放倍率（1.0 = 100%, 1.25 = 125%, 1.5 = 150%）。非 Windows 或无法探测时为 1.0。
+    pub dpi_scale: f64,
+}
+
+/// 进程级 DPI 感知初始化（幂等，可多次调用）。
+///
+/// Windows 侧按 PerMonitorV2 → PerMonitor → System 依次动态尝试，确保
+/// `GetSystemMetrics`、`EnumDisplayMonitors`、`GetMonitorInfoW`、GDI `BitBlt`
+/// 与 `SendInput` 全部工作在**物理像素**坐标系，在 125%/150%/200% 缩放下与
+/// DXGI 抓屏零偏移。即使无 manifest（开发/测试构建）或 `--view headless`
+/// 未走 winit 开窗，也保持一致。
+pub fn enable_dpi_awareness() {
+    #[cfg(windows)]
+    {
+        use std::sync::Once;
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            use windows_sys::Win32::System::LibraryLoader::{
+                GetModuleHandleA, GetProcAddress, LoadLibraryA,
+            };
+            unsafe {
+                // 1. Win10 1703+: SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4)
+                let user32 = GetModuleHandleA(b"user32.dll\0".as_ptr());
+                if !user32.is_null() {
+                    if let Some(p) = GetProcAddress(user32, b"SetProcessDpiAwarenessContext\0".as_ptr()) {
+                        type FnCtx = unsafe extern "system" fn(isize) -> i32;
+                        let f: FnCtx = std::mem::transmute(p);
+                        // -4isize = DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+                        if f(-4isize) != 0 {
+                            tracing::debug!("DPI awareness enabled: PerMonitorV2");
+                            return;
+                        }
+                    }
+                }
+                // 2. Win8.1+: shcore.dll!SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE = 2)
+                let shcore = LoadLibraryA(b"shcore.dll\0".as_ptr());
+                if !shcore.is_null() {
+                    if let Some(p) = GetProcAddress(shcore, b"SetProcessDpiAwareness\0".as_ptr()) {
+                        type FnShcore = unsafe extern "system" fn(i32) -> i32;
+                        let f: FnShcore = std::mem::transmute(p);
+                        let hr = f(2);
+                        // S_OK (0) or E_ACCESSDENIED (0x80070005, already set by manifest)
+                        if hr == 0 || hr as u32 == 0x8007_0005 {
+                            tracing::debug!("DPI awareness enabled/inherited: PerMonitor (hr=0x{:08X})", hr as u32);
+                            return;
+                        }
+                    }
+                }
+                // 3. Vista+: SetProcessDPIAware()
+                if !user32.is_null() {
+                    if let Some(p) = GetProcAddress(user32, b"SetProcessDPIAware\0".as_ptr()) {
+                        type FnLegacy = unsafe extern "system" fn() -> i32;
+                        let f: FnLegacy = std::mem::transmute(p);
+                        let _ = f();
+                        tracing::debug!("DPI awareness enabled: System (legacy)");
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// 由显示器拓扑计算虚拟桌面包围盒 `(x, y, width, height)`（纯函数，便于跨平台单测）。
+pub fn virtual_desktop_bounds_from_monitors(monitors: &[MonitorInfo]) -> (i32, i32, u32, u32) {
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    let mut any = false;
+    for m in monitors {
+        if m.width == 0 || m.height == 0 {
+            continue;
+        }
+        any = true;
+        min_x = min_x.min(m.x);
+        min_y = min_y.min(m.y);
+        max_x = max_x.max(m.x.saturating_add(m.width as i32));
+        max_y = max_y.max(m.y.saturating_add(m.height as i32));
+    }
+    if !any {
+        return (0, 0, 0, 0);
+    }
+    (
+        min_x,
+        min_y,
+        max_x.saturating_sub(min_x).max(0) as u32,
+        max_y.saturating_sub(min_y).max(0) as u32,
+    )
+}
+
+/// 查询当前系统的虚拟桌面物理边界 `(x, y, width, height)`。
+/// Windows 优先读 `GetSystemMetrics(SM_*VIRTUALSCREEN)`（与 `SendInput`
+/// `MOUSEEVENTF_VIRTUALDESK` 同源），不可用时回退显示器并集。
+pub fn virtual_desktop_bounds(monitors: &[MonitorInfo]) -> (i32, i32, u32, u32) {
+    #[cfg(windows)]
+    {
+        enable_dpi_awareness();
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN,
+        };
+        unsafe {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if vw > 0 && vh > 0 {
+                return (vx, vy, vw as u32, vh as u32);
+            }
+        }
+    }
+    virtual_desktop_bounds_from_monitors(monitors)
+}
+
+/// Windows 辅助：按点查询所在显示器的 `(is_primary, dpi_scale)`（DXGI 与 GDI 共用）。
+#[cfg(windows)]
+pub(crate) fn query_monitor_dpi_scale_by_hmon(
+    hmon: windows_sys::Win32::Graphics::Gdi::HMONITOR,
+) -> f64 {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+    type FnGetDpi = unsafe extern "system" fn(
+        windows_sys::Win32::Graphics::Gdi::HMONITOR,
+        i32,
+        *mut u32,
+        *mut u32,
+    ) -> i32;
+    static GET_DPI_FOR_MONITOR: OnceLock<Option<FnGetDpi>> = OnceLock::new();
+
+    if hmon.is_null() {
+        return 1.0;
+    }
+    let f = *GET_DPI_FOR_MONITOR.get_or_init(|| unsafe {
+        let shcore = LoadLibraryA(b"shcore.dll\0".as_ptr());
+        if shcore.is_null() {
+            return None;
+        }
+        GetProcAddress(shcore, b"GetDpiForMonitor\0".as_ptr())
+            .map(|p| std::mem::transmute::<_, FnGetDpi>(p))
+    });
+    if let Some(f) = f {
+        let mut dx: u32 = 96;
+        let mut dy: u32 = 96;
+        // MDT_EFFECTIVE_DPI = 0
+        if unsafe { f(hmon, 0, &mut dx, &mut dy) } == 0 && (48..=960).contains(&dx) {
+            return (dx as f64) / 96.0;
+        }
+    }
+    1.0
+}
+
+#[cfg(windows)]
+pub(crate) fn query_monitor_meta_by_point(x: i32, y: i32) -> (bool, f64) {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
+    enable_dpi_awareness();
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_null() {
+            return (x == 0 && y == 0, 1.0);
+        }
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let is_primary = if GetMonitorInfoW(hmon, &mut mi) != 0 {
+            (mi.dwFlags & MONITORINFOF_PRIMARY_FLAG) != 0
+        } else {
+            x == 0 && y == 0
+        };
+        let dpi_scale = query_monitor_dpi_scale_by_hmon(hmon);
+        (is_primary, dpi_scale)
+    }
+}
+
+/// Windows 辅助：探测当前进程是否处于无法访问交互桌面的状态（Session 0 / 锁屏 / UAC 安全桌面），
+/// 并把原始捕获错误包装成可诊断信息。
+#[cfg(windows)]
+pub(crate) fn enrich_capture_error(raw: String) -> String {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop};
+    const DESKTOP_READOBJECTS: u32 = 0x0001;
+    unsafe {
+        let hdesk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if hdesk.is_null() {
+            let err = GetLastError();
+            return format!(
+                "interactive desktop unavailable (Session 0, lock screen, or UAC secure desktop; OpenInputDesktop err={err}): {raw}"
+            );
+        }
+        let _ = CloseDesktop(hdesk);
+    }
+    raw
+}
+
+/// 无需开启视频流即可静态列出可用显示器拓扑（供 MCP `desktop_monitors` / `desktop_screenshot` / `desktop_mouse` 使用）。
+pub fn list_monitors_static_for_config(
+    kind: &str,
+    x_display: Option<&str>,
+) -> Result<Vec<MonitorInfo>, String> {
+    enable_dpi_awareness();
+    match kind {
+        "none" => Err("desktop capture is disabled (--desktop-capture none)".to_string()),
+        #[cfg(windows)]
+        "gdi" | "windows" => {
+            let mons = gdi::list_monitors_gdi();
+            if mons.is_empty() {
+                Err(enrich_capture_error("no GDI monitors detected".to_string()))
+            } else {
+                Ok(mons)
+            }
+        }
+        #[cfg(windows)]
+        "dxgi" | "auto" => {
+            let mons = crate::agent::desktop::dxgi::list_monitors_static();
+            if !mons.is_empty() {
+                return Ok(mons);
+            }
+            let gdi_mons = gdi::list_monitors_gdi();
+            if !gdi_mons.is_empty() {
+                return Ok(gdi_mons);
+            }
+            Err(enrich_capture_error(
+                "no active desktop monitors detected via DXGI or GDI".to_string(),
+            ))
+        }
+        #[cfg(not(windows))]
+        "x11" | "auto" => {
+            let src = X11Source::open_with_x_display(None, x_display)?;
+            let mut mons = src.list_monitors();
+            // 过滤掉未接通（0x0）的 RANDR 输出；若 Xvfb 未暴露活跃 RANDR 输出，兜底用 root 尺寸。
+            mons.retain(|m| m.width > 0 && m.height > 0);
+            if mons.is_empty() {
+                let (w, h) = src.resolution();
+                if w > 0 && h > 0 {
+                    mons.push(MonitorInfo {
+                        name: x_display
+                            .map(|s| s.to_string())
+                            .or_else(|| std::env::var("DISPLAY").ok())
+                            .unwrap_or_else(|| "X11".to_string()),
+                        width: w as u32,
+                        height: h as u32,
+                        x: 0,
+                        y: 0,
+                        is_primary: true,
+                        dpi_scale: 1.0,
+                    });
+                }
+            }
+            if mons.is_empty() {
+                Err("no active X11 monitors detected".to_string())
+            } else {
+                Ok(mons)
+            }
+        }
+        #[cfg(not(windows))]
+        "dxgi" => Err("DXGI capture is Windows-only".to_string()),
+        #[cfg(not(windows))]
+        "gdi" | "windows" => Err("GDI capture is Windows-only".to_string()),
+        #[cfg(windows)]
+        "x11" => Err("X11 capture is Linux-only".to_string()),
+        "wayland" => {
+            let (src, _) = open_source("wayland", None, x_display)?;
+            let (w, h) = src.resolution();
+            Ok(vec![MonitorInfo {
+                name: "wayland-0".to_string(),
+                width: w as u32,
+                height: h as u32,
+                x: 0,
+                y: 0,
+                is_primary: true,
+                dpi_scale: 1.0,
+            }])
+        }
+        other => Err(format!("unknown capture kind: {other}")),
+    }
 }
 
 /// 把所选显示器原点打包进一个原子量（`x << 32 | y`，两半都按 u32 位模式
@@ -201,14 +480,24 @@ fn open_auto(
     {
         let _ = x_display; // Windows 无 X display 语义
         let idx = display.and_then(parse_monitor_index).unwrap_or(0);
+        let preferred_name = crate::agent::desktop::dxgi::list_monitors_static()
+            .get(idx)
+            .map(|m| m.name.clone());
         match crate::agent::desktop::dxgi::DxgiSource::open_verified_at(idx) {
             Ok(s) => Ok((Box::new(s) as Box<dyn FrameSource>, "dxgi".to_string())),
             Err(e) => {
                 tracing::warn!("dxgi capture unavailable ({e}) — falling back to GDI");
-                #[cfg(windows)]
-                {
-                    ok_backend(gdi::GdiSource::open_at(idx), "gdi")
-                }
+                // 回退 GDI 时按设备名（如 `\\.\DISPLAY2`）对齐目标屏，避免多适配器下
+                // DXGI 与 EnumDisplayMonitors 枚举顺序不同导致切错屏。
+                let gdi_idx = preferred_name
+                    .as_deref()
+                    .and_then(|name| {
+                        gdi::list_monitors_gdi()
+                            .iter()
+                            .position(|m| m.name.eq_ignore_ascii_case(name))
+                    })
+                    .unwrap_or(idx);
+                ok_backend(gdi::GdiSource::open_at(gdi_idx), "gdi")
             }
         }
     }
@@ -263,11 +552,76 @@ fn open_gdi() -> Result<Box<dyn FrameSource>, String> {
 /// - capture 线程持续出错时累计 `err_count` 并保存 `last_err`，供主循环
 ///   按 `MAX_CAPTURE_ERRORS` 终止决策；
 /// - drop 时置 stop 并 join，保证线程干净退出（不再有后台孤儿线程）。
+/// 正在运行的抓帧线程的按需单帧抓拍请求口（供 MCP `desktop_screenshot`
+/// 在浏览器视频流并发开启时复用同一采集源，避免重复打开 DXGI duplication）。
+pub struct SnapshotHub {
+    pending: std::sync::Mutex<Vec<std::sync::mpsc::Sender<Result<Frame, String>>>>,
+    wake: (std::sync::Mutex<bool>, std::sync::Condvar),
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl SnapshotHub {
+    fn new() -> Self {
+        Self {
+            pending: std::sync::Mutex::new(Vec::new()),
+            wake: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// 请求抓帧线程立刻返回最新一帧（唤醒静止退避 sleep）。
+    pub fn request(&self, timeout: std::time::Duration) -> Result<Frame, String> {
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("live capture thread closed".to_string());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending.lock().unwrap().push(tx);
+        self.notify_wake();
+        rx.recv_timeout(timeout)
+            .map_err(|_| "live capture snapshot timed out".to_string())?
+    }
+
+    fn notify_wake(&self) {
+        let (lock, cv) = &self.wake;
+        let mut flag = lock.lock().unwrap();
+        *flag = true;
+        cv.notify_all();
+    }
+
+    fn wait_or_wake(&self, dur: std::time::Duration) {
+        let (lock, cv) = &self.wake;
+        let mut flag = lock.lock().unwrap();
+        if !*flag {
+            let (g, _) = cv.wait_timeout(flag, dur).unwrap();
+            flag = g;
+        }
+        *flag = false;
+    }
+
+    fn drain_waiters(&self) -> Vec<std::sync::mpsc::Sender<Result<Frame, String>>> {
+        let mut g = self.pending.lock().unwrap();
+        if g.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut *g)
+        }
+    }
+
+    fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify_wake();
+        for tx in self.drain_waiters() {
+            let _ = tx.send(Err("live capture stopped".to_string()));
+        }
+    }
+}
+
 pub struct ThreadedFrameSource {
     latest: Arc<std::sync::Mutex<Option<Frame>>>,
     err_count: Arc<std::sync::atomic::AtomicU32>,
     last_err: Arc<std::sync::Mutex<Option<String>>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
+    snapshot_hub: Arc<SnapshotHub>,
     thread: Option<std::thread::JoinHandle<()>>,
     width: usize,
     height: usize,
@@ -316,7 +670,14 @@ impl ThreadedFrameSource {
         let err_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let last_err = Arc::new(std::sync::Mutex::new(None));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (s1, l1, e1, le1) = (stop.clone(), latest.clone(), err_count.clone(), last_err.clone());
+        let snapshot_hub = Arc::new(SnapshotHub::new());
+        let (s1, l1, e1, le1, sh1) = (
+            stop.clone(),
+            latest.clone(),
+            err_count.clone(),
+            last_err.clone(),
+            snapshot_hub.clone(),
+        );
         let o1 = origin_sink.clone();
         let builder = std::thread::Builder::new().name("desktop-capture".to_string());
         let thread = builder
@@ -342,9 +703,17 @@ impl ThreadedFrameSource {
                         sink.store(pack_origin(ox, oy), O::Relaxed);
                     }
                     let mut same = false; // 本拍画面未变（静止退化）
+                    let snap_waiters = sh1.drain_waiters();
                     match inner.next_frame() {
                         Ok(f) => {
                             e1.store(0, O::Relaxed);
+                            for tx in snap_waiters {
+                                let _ = tx.send(Ok(Frame {
+                                    bgra: f.bgra.clone(),
+                                    width: f.width,
+                                    height: f.height,
+                                }));
+                            }
                             same = match &last_raw {
                                 Some((lw, lh, buf)) => {
                                     *lw == f.width && *lh == f.height && buf.as_slice() == f.bgra.as_slice()
@@ -359,27 +728,31 @@ impl ThreadedFrameSource {
                             }
                         }
                         Err(e) => {
+                            for tx in snap_waiters {
+                                let _ = tx.send(Err(e.clone()));
+                            }
                             e1.fetch_add(1, O::Relaxed);
                             *le1.lock().unwrap() = Some(e);
                         }
                     }
                     // 防空转（对齐 rustdesk 静止停抓）：
                     // - 动态（本拍画面变化）：让出 CPU 即可，快源（测试 mock）全速产帧；
-                    // - 静止（本拍画面未变）：退避 sleep 缩短抓帧频率——X 往返/DXGI
-                    //   acquire 在此刻只是白耗 CPU，静置桌面 agent 应空载（R3 乙85）。
-                    //   上限 ~100ms ≈ 10fps 轮询：内容一旦变化下一拍立即恢复全速
-                    //   （waiting-on-change 抓帧语义，R3 乙57/82）。
+                    // - 静止（本拍画面未变）：退避等待 100ms（可被按需抓拍/停止即时唤醒）。
+                    if s1.load(O::Relaxed) {
+                        break;
+                    }
                     if same {
-                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        sh1.wait_or_wake(std::time::Duration::from_millis(100));
                     } else if max_fps > 0.0 {
                         // 抓帧独立上限（R5#135）：动态也按 max_fps 节流，
                         // 省 X/DXGI 往返（低配 CPU 友好）。1/0 防除零。
                         let interval = (1000.0 / max_fps).max(1.0) as u64;
-                        std::thread::sleep(std::time::Duration::from_millis(interval));
+                        sh1.wait_or_wake(std::time::Duration::from_millis(interval));
                     } else {
                         std::thread::yield_now();
                     }
                     }
+                    sh1.close();
                 };
                 if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
                     // 置 u32::MAX 触发 pipeline 的 MAX_CAPTURE_ERRORS 终止并回传。
@@ -390,6 +763,7 @@ impl ThreadedFrameSource {
                         .or_else(|| panic.downcast_ref::<String>().cloned())
                         .unwrap_or_else(|| "capture thread panicked (unknown payload)".to_string());
                     *le1.lock().unwrap() = Some(format!("capture thread panic: {msg}"));
+                    sh1.close();
                 }
             })
             .map_err(|e| format!("spawn capture thread: {e}"))?;
@@ -398,10 +772,16 @@ impl ThreadedFrameSource {
             err_count,
             last_err,
             stop,
+            snapshot_hub,
             thread: Some(thread),
             width,
             height,
         })
+    }
+
+    /// 返回按需单帧抓拍请求口（与正在运行的视频流共享同一采集源）。
+    pub fn snapshot_hub(&self) -> Arc<SnapshotHub> {
+        self.snapshot_hub.clone()
     }
 
     /// 取走当前最新帧；尚无新帧时返回 `None`（主循环跳帧，不阻塞）。
@@ -431,6 +811,7 @@ impl Drop for ThreadedFrameSource {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering as O;
         self.stop.store(true, O::Relaxed);
+        self.snapshot_hub.close();
         if let Some(t) = self.thread.take() {
             // join 等线程退出；真实后端最多阻塞一个抓帧周期（DXGI 静止
             // 200ms timeout / X11 一次往返），毫秒级可接受。
@@ -639,6 +1020,13 @@ impl X11Source {
         else {
             return out;
         };
+        let primary_oid = self
+            .conn
+            .randr_get_output_primary(self.root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.output)
+            .unwrap_or(0);
         for oid in res.outputs {
             let Some(info) = self
                 .conn
@@ -650,13 +1038,26 @@ impl X11Source {
             };
             let name = String::from_utf8_lossy(&info.name).to_string();
             let (w, h, x, y) = Self::crtc_rect_of(&self.conn, info.crtc);
+            let is_primary = primary_oid != 0 && oid == primary_oid;
             out.push(MonitorInfo {
                 name,
                 width: w,
                 height: h,
                 x,
                 y,
+                is_primary,
+                dpi_scale: 1.0,
             });
+        }
+        // 若 RANDR 未显式标记主屏（如 Xvfb），按原点 (0,0) 或首个活跃输出补标主屏。
+        if !out.iter().any(|m| m.is_primary) {
+            let primary_idx = out
+                .iter()
+                .position(|m| m.width > 0 && m.height > 0 && m.x == 0 && m.y == 0)
+                .or_else(|| out.iter().position(|m| m.width > 0 && m.height > 0));
+            if let Some(idx) = primary_idx {
+                out[idx].is_primary = true;
+            }
         }
         out
     }
@@ -1245,12 +1646,15 @@ impl X11Source {
 
 #[cfg(windows)]
 mod gdi {
-    use super::{Frame, FrameSource, MonitorInfo};
+    use super::{
+        enable_dpi_awareness, enrich_capture_error, query_monitor_dpi_scale_by_hmon, Frame,
+        FrameSource, MonitorInfo,
+    };
     use windows_sys::Win32::Foundation::{GetLastError, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
         EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject,
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFOEXW,
         SRCCOPY,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
@@ -1280,9 +1684,10 @@ mod gdi {
     unsafe impl Send for GdiSource {}
 
     /// EnumDisplayMonitors 枚举全部显示器几何（系统枚举顺序，主屏通常在
-    /// 前）。`GetMonitorInfoW` 取 `rcMonitor`（虚拟桌面坐标 + 分辨率）。
-    /// 失败的显示器（GetMonitorInfoW 返回 0）跳过。
+    /// 前）。`GetMonitorInfoW(MONITORINFOEXW)` 取真实设备名（如 `\\.\DISPLAY2`）、
+    /// `rcMonitor`（物理像素，需进程 DPI 感知）、`MONITORINFOF_PRIMARY` 与 `dpi_scale`。
     pub(super) fn list_monitors_gdi() -> Vec<MonitorInfo> {
+        enable_dpi_awareness();
         struct Ctx {
             idx: u32,
             out: Vec<MonitorInfo>,
@@ -1302,20 +1707,34 @@ mod gdi {
             _rect: *mut RECT,
             lparam: isize,
         ) -> windows_sys::Win32::Foundation::BOOL {
+            const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
             let ctx = unsafe { &mut *(lparam as *mut Ctx) };
-            let mut mi: MONITORINFO = std::mem::zeroed();
-            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            if unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0 {
-                let r = &mi.rcMonitor;
-                // 名称里的序号用**已收集数量**，与 `open_at`/`list_monitors`
-                // 的数组下标（浏览器下拉 value）严格一致（MYS-2765 #9）。
+            let mut mi: MONITORINFOEXW = std::mem::zeroed();
+            mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if unsafe { GetMonitorInfoW(hmon, &mut mi.monitorInfo) } != 0 {
+                let r = &mi.monitorInfo.rcMonitor;
                 let ordinal = ctx.out.len() + 1;
+                let dev_len = mi
+                    .szDevice
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(mi.szDevice.len());
+                let dev_name = String::from_utf16_lossy(&mi.szDevice[..dev_len]);
+                let name = if dev_name.is_empty() {
+                    format!("DISPLAY{ordinal}")
+                } else {
+                    dev_name
+                };
+                let is_primary = (mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY_FLAG) != 0;
+                let dpi_scale = query_monitor_dpi_scale_by_hmon(hmon);
                 ctx.out.push(MonitorInfo {
-                    name: format!("DISPLAY{ordinal}"),
+                    name,
                     width: (r.right - r.left).max(0) as u32,
                     height: (r.bottom - r.top).max(0) as u32,
                     x: r.left,
                     y: r.top,
+                    is_primary,
+                    dpi_scale,
                 });
             }
             ctx.idx += 1;
@@ -1330,10 +1749,10 @@ mod gdi {
         pub fn open_at(index: usize) -> Result<Self, String> {
             let monitors = list_monitors_gdi();
             if index >= monitors.len() {
-                return Err(format!(
+                return Err(enrich_capture_error(format!(
                     "no GDI monitor #{index} (only {} detected)",
                     monitors.len()
-                ));
+                )));
             }
             let m = &monitors[index];
             tracing::info!(
@@ -1464,7 +1883,10 @@ mod gdi {
             let sy = self.mon_y;
             let ok = BitBlt(self.mem_dc, 0, 0, w, h, self.screen_dc, sx, sy, SRCCOPY);
             if ok == 0 {
-                return Err(format!("BitBlt failed (err={})", GetLastError()));
+                return Err(enrich_capture_error(format!(
+                    "BitBlt failed (err={})",
+                    GetLastError()
+                )));
             }
             Ok(())
         }
@@ -2215,6 +2637,83 @@ mod tests {
         assert!(ts.err_count() > 0, "errors must accumulate in the thread");
         assert!(ts.try_latest().is_none(), "no frame when the source always fails");
         assert_eq!(ts.last_err().as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn test_virtual_desktop_bounds_from_monitors() {
+        assert_eq!(virtual_desktop_bounds_from_monitors(&[]), (0, 0, 0, 0));
+        let single = vec![MonitorInfo {
+            name: "\\\\.\\DISPLAY2".into(),
+            width: 1920,
+            height: 1080,
+            x: 0,
+            y: 0,
+            is_primary: true,
+            dpi_scale: 1.25,
+        }];
+        assert_eq!(virtual_desktop_bounds_from_monitors(&single), (0, 0, 1920, 1080));
+
+        // 主屏在 (0,0)，左侧副屏负坐标 (-1920, 120)
+        let dual = vec![
+            MonitorInfo {
+                name: "\\\\.\\DISPLAY2".into(),
+                width: 1920,
+                height: 1080,
+                x: 0,
+                y: 0,
+                is_primary: true,
+                dpi_scale: 1.25,
+            },
+            MonitorInfo {
+                name: "\\\\.\\DISPLAY1".into(),
+                width: 1920,
+                height: 1080,
+                x: -1920,
+                y: 120,
+                is_primary: false,
+                dpi_scale: 1.0,
+            },
+        ];
+        assert_eq!(virtual_desktop_bounds_from_monitors(&dual), (-1920, 0, 3840, 1200));
+    }
+
+    #[test]
+    fn test_threaded_source_snapshot_hub_wakes_static_stream() {
+        struct StaticColor {
+            val: std::sync::Arc<std::sync::atomic::AtomicU8>,
+        }
+        impl FrameSource for StaticColor {
+            fn next_frame(&mut self) -> Result<Frame, String> {
+                let v = self.val.load(std::sync::atomic::Ordering::SeqCst);
+                Ok(Frame {
+                    bgra: vec![v; 4 * 4 * 4],
+                    width: 4,
+                    height: 4,
+                })
+            }
+            fn resolution(&self) -> (usize, usize) {
+                (4, 4)
+            }
+        }
+        let val = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(42));
+        let ts = ThreadedFrameSource::spawn(Box::new(StaticColor { val: val.clone() })).unwrap();
+        // 消费首帧并进入静止退避。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && ts.try_latest().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // 画面变更后通过 snapshot_hub 立即唤醒抓取最新帧。
+        val.store(99, std::sync::atomic::Ordering::SeqCst);
+        let hub = ts.snapshot_hub();
+        let snap = hub
+            .request(std::time::Duration::from_secs(2))
+            .expect("snapshot must succeed from running stream");
+        assert_eq!((snap.width, snap.height), (4, 4));
+        assert_eq!(snap.bgra[0], 99, "snapshot must return fresh frame after wake");
+        drop(ts);
+        // 停止后再请求应快速返回错误而不是挂死。
+        assert!(hub.request(std::time::Duration::from_millis(200)).is_err());
     }
 }
 

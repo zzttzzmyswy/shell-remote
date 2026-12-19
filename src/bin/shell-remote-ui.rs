@@ -186,6 +186,11 @@ impl View {
 }
 
 fn main() -> anyhow::Result<()> {
+    // 尽早启用 Per-Monitor V2 DPI 感知（早于任何 Win32/GUI/GDI/DXGI 调用）：
+    // 无 manifest 的开发构建与 `--view headless` 下（未走 winit 开窗）也能保证
+    // GetSystemMetrics / EnumDisplayMonitors / GDI / SendInput 全链路使用物理像素，
+    // 125%/150% 缩放下零偏移。
+    shell_remote::agent::desktop::capture::enable_dpi_awareness();
     let cli = Cli::parse();
     let Some(command) = cli.command else {
         let dir = shell_remote::default_log_dir();

@@ -36,6 +36,11 @@ pub const MIN_PEER_PROTOCOL_VERSION: u32 = 0;
 /// 里声明；老 relay 只能靠 `desktop_binary: true` 这个布尔字段告知。
 pub const CAP_DESKTOP_BINARY_UPLINK: &str = "desktop:binary-uplink";
 
+/// agent 能力字符串：agent 支持 MCP Computer Use 桌面操控消息（`mcp:desktop` /
+/// `mcp:desktop_result`）。仅带 `desktop` feature 的构建声明；老 agent 与 lean
+/// CLI 不声明，relay 据此在发包前快速给出可诊断错误而不是等到超时。
+pub const CAP_DESKTOP_MCP: &str = "desktop:mcp-v1";
+
 /// 当前 relay 声明的全部能力（注册响应 `relay_capabilities` 的内容）。
 /// agent 判定某个 relay 能力时**必须**看这个列表，而不是看 relay 版本号。
 pub const RELAY_CAPABILITIES: &[&str] = &[CAP_DESKTOP_BINARY_UPLINK];
@@ -72,6 +77,7 @@ pub const AGENT_TO_RELAY_TYPES: &[&str] = &[
     "fs:mkdir",
     "mcp:result",
     "mcp:exec_result",
+    "mcp:desktop_result",
     // 会话状态
     "session:users",
     "session:tab_list",
@@ -133,6 +139,7 @@ pub const RELAY_TO_AGENT_TYPES: &[&str] = &[
     "mcp:exec_input",
     "mcp:exec_close",
     "mcp:exec_list",
+    "mcp:desktop",
     // 桌面控制
     "desktop:start",
     "desktop:stop",
@@ -580,6 +587,12 @@ mod tests {
         );
         assert!(is_known_relay_type("desktop:p2p-offer"));
         assert!(is_known_relay_type("desktop:p2p-candidate"));
+        assert!(is_known_relay_type("mcp:desktop"));
+        assert!(is_known_agent_type("mcp:desktop_result"));
+        assert!(!is_known_agent_type("mcp:desktop"));
+        assert!(!is_known_relay_type("mcp:desktop_result"));
+        assert!(requires_write("mcp:desktop"));
+        assert!(requires_write("mcp:desktop_result"));
         // agent 侧应答类消息不得被误登记成 relay→agent。
         assert!(!is_known_relay_type("desktop:p2p-answer"));
         assert!(!is_known_relay_type("desktop:p2p-state"));

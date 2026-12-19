@@ -14,6 +14,7 @@
 pub mod capture;
 pub mod color;
 pub mod clipboard;
+pub mod computer_use;
 pub mod encoder;
 pub mod input;
 pub mod mp4;
@@ -405,6 +406,13 @@ pub struct DesktopManager {
     /// [`Self::handle_mouse`] 给鼠标移动加上它——否则采集副屏时点击落到主屏
     /// （MYS-2765 #10）。默认 (0,0) = 整屏/单屏采集。
     capture_origin: Arc<std::sync::atomic::AtomicI64>,
+    /// 正在运行的浏览器桌面流的按需单帧抓拍句柄（MCP `desktop_screenshot`
+    /// 并发存在时直接复用该采集源，避免重复打开 DXGI duplication）。
+    live_stream: Arc<std::sync::Mutex<Option<computer_use::LiveStreamSnapshot>>>,
+    /// 串行化无视频流时的按需截屏打开/释放，避免并发截屏互相抢占 DXGI 句柄。
+    snapshot_lock: tokio::sync::Mutex<()>,
+    /// 串行化多步 MCP 输入操作（拖拽 / 剪贴板粘贴输入），防止并发互相覆盖剪贴板。
+    mcp_input_lock: tokio::sync::Mutex<()>,
 }
 
 impl DesktopManager {
@@ -447,6 +455,9 @@ impl DesktopManager {
             backpressure: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             last_congest_idr_at: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             capture_origin: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            live_stream: Arc::new(std::sync::Mutex::new(None)),
+            snapshot_lock: tokio::sync::Mutex::new(()),
+            mcp_input_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -892,6 +903,61 @@ impl DesktopManager {
         inj.send(ev);
     }
 
+    /// 原子执行一批输入事件并同步等待完成结果（MCP Computer Use 使用）。
+    pub(crate) async fn execute_input_batch(
+        &self,
+        events: Vec<input::InputEvent>,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        #[cfg(test)]
+        {
+            let sink = self.input_sink.lock().unwrap().clone();
+            if let Some(sink) = sink {
+                for ev in events {
+                    sink(ev);
+                }
+                return Ok(());
+            }
+        }
+        let sender = {
+            let mut g = self.injector.lock().await;
+            if let Some(inj) = g.as_ref() {
+                if !inj.is_alive() {
+                    tracing::warn!("desktop input worker exited — respawning injector");
+                    *g = None;
+                }
+            }
+            let inj = g.get_or_insert_with(input::InputInjector::start);
+            inj.batch_sender()
+        };
+        tokio::task::spawn_blocking(move || sender.execute_batch(events, timeout))
+            .await
+            .map_err(|e| format!("desktop input task failed: {e}"))?
+    }
+
+    /// 同步设置远端剪贴板并等待结果（MCP `desktop_type(method="clipboard")` 使用）。
+    pub(crate) async fn clipboard_set_sync(&self, text: String) -> Result<(), String> {
+        let text = clipboard_truncate(&text, CLIPBOARD_MAX_CHARS).to_string();
+        let clip = {
+            let mut g = self.clipboard.lock().await;
+            g.get_or_insert_with(clipboard::ClipboardSync::start).clone()
+        };
+        tokio::task::spawn_blocking(move || clip.set_sync(text))
+            .await
+            .map_err(|e| format!("clipboard set task failed: {e}"))?
+    }
+
+    /// 同步读取远端剪贴板（MCP `desktop_type` 恢复原剪贴板用）。
+    pub(crate) async fn clipboard_get_result(&self) -> Result<String, String> {
+        let clip = {
+            let mut g = self.clipboard.lock().await;
+            g.get_or_insert_with(clipboard::ClipboardSync::start).clone()
+        };
+        tokio::task::spawn_blocking(move || clip.get_result())
+            .await
+            .map_err(|e| format!("clipboard get task failed: {e}"))?
+    }
+
     /// 单测用：安装输入替身，之后 `handle_mouse`/`handle_key` 的事件都交给它。
     #[cfg(test)]
     fn set_input_sink(&self, sink: InputSink) {
@@ -1010,6 +1076,7 @@ impl DesktopManager {
             exit_state: exit_state.clone(),
             capture_origin: self.capture_origin.clone(),
             x_display,
+            live_stream: self.live_stream.clone(),
         };
         let generation = self.generation.clone();
         let guard_post = post.clone();
@@ -1418,6 +1485,8 @@ struct RunShared {
     /// 如 `:0`）。序号选屏时用它做 X 连接，避免浏览器切屏把启动配置丢掉
     /// （MYS-2765 #9：没有 `$DISPLAY` 的 systemd 服务里切屏会连不上）。
     x_display: Option<String>,
+    /// 正在运行的桌面流按需抓帧注册槽（pipeline 退出时通过 guard 自动清理）。
+    live_stream: Arc<std::sync::Mutex<Option<computer_use::LiveStreamSnapshot>>>,
 }
 
 /// 把捕获源原点写进共享原子（MYS-2765 #10）。
@@ -1487,6 +1556,7 @@ async fn run_desktop_pipeline(
         capture_origin,
         // 只在 run_desktop_loop（打开捕获源）用到，pipeline 不用。
         x_display: _,
+        live_stream,
     } = shared;
     // cfg 需可变：编码器 fallback 后回写实际 codec。
     let mut cfg = cfg;
@@ -1508,7 +1578,9 @@ async fn run_desktop_pipeline(
     // 浏览器发来的坐标是画面内的，注入前必须加上该屏原点。源在被 move 进
     // 抓帧线程之前先写一次（首帧到达前浏览器就可能发点击），之后由抓帧线程
     // 每拍同步（显示器被挪动 / DXGI 重建都会改它）。
-    store_origin(&capture_origin, src.origin());
+    let src_origin = src.origin();
+    let src_res = src.resolution();
+    store_origin(&capture_origin, src_origin);
     // R5 #127 内存池：编码循环帧 buffer 池（capture 借出 + 主循环归还环形）。
     let frame_pool = std::sync::Arc::new(FramePool::new(4));
     // 截图线程化（rustdesk capture 线程对齐）：capture 挪到独立线程持续
@@ -1535,6 +1607,38 @@ async fn run_desktop_pipeline(
             return;
         }
     };
+    // 将正在运行的抓帧线程暴露给 MCP `desktop_screenshot`（同屏直接复用，
+    // 避免与 DXGI 视频流并发重复 DuplicateOutput）；退出/panic 时由 guard 清理。
+    let active_mon_idx = cfg
+        .display
+        .as_deref()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .or_else(|| {
+            monitors.iter().position(|m| {
+                (m.x, m.y) == src_origin
+                    && m.width as usize == src_res.0
+                    && m.height as usize == src_res.1
+            })
+        })
+        .or_else(|| monitors.iter().position(|m| m.is_primary))
+        .unwrap_or(0);
+    struct LiveStreamGuard(Arc<std::sync::Mutex<Option<computer_use::LiveStreamSnapshot>>>);
+    impl Drop for LiveStreamGuard {
+        fn drop(&mut self) {
+            if let Ok(mut g) = self.0.lock() {
+                *g = None;
+            }
+        }
+    }
+    if let Ok(mut g) = live_stream.lock() {
+        *g = Some(computer_use::LiveStreamSnapshot {
+            monitor_index: active_mon_idx,
+            backend: backend.clone(),
+            hub: threaded.snapshot_hub(),
+            monitor: monitors.get(active_mon_idx).cloned(),
+        });
+    }
+    let _live_stream_guard = LiveStreamGuard(live_stream.clone());
     let (w0_raw, h0_raw) = threaded.resolution();
     // MYS-2765 #5：奇数分辨率不再拒绝启动（真实存在 1366x767 / 1919x1079
     // 这类屏），统一裁剪到偶数后进入转换/编码。奇数行/列本身就无法进 4:2:0，
@@ -3002,6 +3106,7 @@ mod tests {
             exit_state: Arc::new(AtomicU8::new(EXIT_NONE)),
             capture_origin: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             x_display: None,
+            live_stream: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -5127,6 +5232,19 @@ mod tests {
             "noise desktop must keep emitting key frames (got {})",
             keys.len()
         );
+    }
+
+    /// 回归测试（MYS-3622 PR #92 审校）：`execute_input_batch` / `clipboard_set_sync` /
+    /// `clipboard_get_result` 必须在 `current_thread` tokio runtime 下也能安全执行
+    /// （释放 `MutexGuard` 后走 `spawn_blocking`，不得因 `block_in_place` panic）。
+    #[tokio::test(flavor = "current_thread")]
+    async fn mcp_input_and_clipboard_sync_do_not_panic_on_current_thread_runtime() {
+        let mgr = DesktopManager::new(DesktopConfig::default());
+        let _ = mgr
+            .execute_input_batch(Vec::new(), Duration::from_secs(2))
+            .await;
+        let _ = mgr.clipboard_set_sync("probe".to_string()).await;
+        let _ = mgr.clipboard_get_result().await;
     }
 }
 
