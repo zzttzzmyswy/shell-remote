@@ -32,6 +32,7 @@ pub enum ClipCmd {
 }
 
 /// Handle to the clipboard worker thread.
+#[derive(Clone)]
 pub struct ClipboardSync {
     tx: mpsc::SyncSender<ClipCmd>,
 }

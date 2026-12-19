@@ -152,28 +152,33 @@ pub fn virtual_desktop_bounds(monitors: &[MonitorInfo]) -> (i32, i32, u32, u32) 
 pub(crate) fn query_monitor_dpi_scale_by_hmon(
     hmon: windows_sys::Win32::Graphics::Gdi::HMONITOR,
 ) -> f64 {
+    use std::sync::OnceLock;
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+    type FnGetDpi = unsafe extern "system" fn(
+        windows_sys::Win32::Graphics::Gdi::HMONITOR,
+        i32,
+        *mut u32,
+        *mut u32,
+    ) -> i32;
+    static GET_DPI_FOR_MONITOR: OnceLock<Option<FnGetDpi>> = OnceLock::new();
+
     if hmon.is_null() {
         return 1.0;
     }
-    unsafe {
+    let f = *GET_DPI_FOR_MONITOR.get_or_init(|| unsafe {
         let shcore = LoadLibraryA(b"shcore.dll\0".as_ptr());
-        if !shcore.is_null() {
-            if let Some(p) = GetProcAddress(shcore, b"GetDpiForMonitor\0".as_ptr()) {
-                type FnGetDpi = unsafe extern "system" fn(
-                    windows_sys::Win32::Graphics::Gdi::HMONITOR,
-                    i32,
-                    *mut u32,
-                    *mut u32,
-                ) -> i32;
-                let f: FnGetDpi = std::mem::transmute(p);
-                let mut dx: u32 = 96;
-                let mut dy: u32 = 96;
-                // MDT_EFFECTIVE_DPI = 0
-                if f(hmon, 0, &mut dx, &mut dy) == 0 && dx >= 48 && dx <= 960 {
-                    return (dx as f64) / 96.0;
-                }
-            }
+        if shcore.is_null() {
+            return None;
+        }
+        GetProcAddress(shcore, b"GetDpiForMonitor\0".as_ptr())
+            .map(|p| std::mem::transmute::<_, FnGetDpi>(p))
+    });
+    if let Some(f) = f {
+        let mut dx: u32 = 96;
+        let mut dy: u32 = 96;
+        // MDT_EFFECTIVE_DPI = 0
+        if unsafe { f(hmon, 0, &mut dx, &mut dy) } == 0 && (48..=960).contains(&dx) {
+            return (dx as f64) / 96.0;
         }
     }
     1.0

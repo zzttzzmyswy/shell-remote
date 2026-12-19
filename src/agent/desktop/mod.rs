@@ -919,32 +919,43 @@ impl DesktopManager {
                 return Ok(());
             }
         }
-        let mut g = self.injector.lock().await;
-        if let Some(inj) = g.as_ref() {
-            if !inj.is_alive() {
-                tracing::warn!("desktop input worker exited — respawning injector");
-                *g = None;
+        let sender = {
+            let mut g = self.injector.lock().await;
+            if let Some(inj) = g.as_ref() {
+                if !inj.is_alive() {
+                    tracing::warn!("desktop input worker exited — respawning injector");
+                    *g = None;
+                }
             }
-        }
-        let inj = g.get_or_insert_with(input::InputInjector::start);
-        // 在锁外 wait 或阻塞池 wait：injector 句柄是轻量 channel，这里同步等待在
-        // `mcp_input_lock` 下已串行化；为不阻塞 tokio worker 线程，用 `block_in_place`。
-        tokio::task::block_in_place(|| inj.execute_batch(events, timeout))
+            let inj = g.get_or_insert_with(input::InputInjector::start);
+            inj.batch_sender()
+        };
+        tokio::task::spawn_blocking(move || sender.execute_batch(events, timeout))
+            .await
+            .map_err(|e| format!("desktop input task failed: {e}"))?
     }
 
     /// 同步设置远端剪贴板并等待结果（MCP `desktop_type(method="clipboard")` 使用）。
     pub(crate) async fn clipboard_set_sync(&self, text: String) -> Result<(), String> {
         let text = clipboard_truncate(&text, CLIPBOARD_MAX_CHARS).to_string();
-        let mut g = self.clipboard.lock().await;
-        let clip = g.get_or_insert_with(clipboard::ClipboardSync::start);
-        tokio::task::block_in_place(|| clip.set_sync(text))
+        let clip = {
+            let mut g = self.clipboard.lock().await;
+            g.get_or_insert_with(clipboard::ClipboardSync::start).clone()
+        };
+        tokio::task::spawn_blocking(move || clip.set_sync(text))
+            .await
+            .map_err(|e| format!("clipboard set task failed: {e}"))?
     }
 
     /// 同步读取远端剪贴板（MCP `desktop_type` 恢复原剪贴板用）。
     pub(crate) async fn clipboard_get_result(&self) -> Result<String, String> {
-        let mut g = self.clipboard.lock().await;
-        let clip = g.get_or_insert_with(clipboard::ClipboardSync::start);
-        tokio::task::block_in_place(|| clip.get_result())
+        let clip = {
+            let mut g = self.clipboard.lock().await;
+            g.get_or_insert_with(clipboard::ClipboardSync::start).clone()
+        };
+        tokio::task::spawn_blocking(move || clip.get_result())
+            .await
+            .map_err(|e| format!("clipboard get task failed: {e}"))?
     }
 
     /// 单测用：安装输入替身，之后 `handle_mouse`/`handle_key` 的事件都交给它。
@@ -5221,6 +5232,19 @@ mod tests {
             "noise desktop must keep emitting key frames (got {})",
             keys.len()
         );
+    }
+
+    /// 回归测试（MYS-3622 PR #92 审校）：`execute_input_batch` / `clipboard_set_sync` /
+    /// `clipboard_get_result` 必须在 `current_thread` tokio runtime 下也能安全执行
+    /// （释放 `MutexGuard` 后走 `spawn_blocking`，不得因 `block_in_place` panic）。
+    #[tokio::test(flavor = "current_thread")]
+    async fn mcp_input_and_clipboard_sync_do_not_panic_on_current_thread_runtime() {
+        let mgr = DesktopManager::new(DesktopConfig::default());
+        let _ = mgr
+            .execute_input_batch(Vec::new(), Duration::from_secs(2))
+            .await;
+        let _ = mgr.clipboard_set_sync("probe".to_string()).await;
+        let _ = mgr.clipboard_get_result().await;
     }
 }
 

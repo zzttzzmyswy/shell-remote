@@ -316,11 +316,40 @@ enum QueueItem {
     Batch(Vec<InputEvent>, mpsc::Sender<Result<(), String>>),
 }
 
+/// 短期批处理发送句柄（从 [`InputInjector::batch_sender`] 克隆得到，供异步调用方在释放
+/// 互斥锁后移入 `spawn_blocking` 等待结果；执行或超时返回即 drop，不延长 worker 生命周期）。
+pub(crate) struct InputBatchSender {
+    tx: mpsc::Sender<QueueItem>,
+}
+
+impl InputBatchSender {
+    pub(crate) fn execute_batch(
+        self,
+        events: Vec<InputEvent>,
+        timeout: std::time::Duration,
+    ) -> Result<(), String> {
+        execute_batch_on_tx(&self.tx, events, timeout)
+    }
+}
+
+fn execute_batch_on_tx(
+    tx: &mpsc::Sender<QueueItem>,
+    events: Vec<InputEvent>,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let (reply_tx, reply_rx) = mpsc::channel();
+    tx.send(QueueItem::Batch(events, reply_tx))
+        .map_err(|_| "desktop input backend unavailable (worker exited)".to_string())?;
+    reply_rx
+        .recv_timeout(timeout)
+        .map_err(|_| "desktop input execution timed out".to_string())?
+}
+
 /// The serial injection worker handle. The platform backend (enigo / Win32) is
 /// `!Send` on some platforms, so it only ever lives on the injection thread.
 pub struct InputInjector {
-    /// 事件通道。**只有**本结构体持有发送端——drop 掉它就等于告诉 worker
-    /// "没有更多输入了"，worker 排空后退出（测试与 stop 都依赖这点）。
+    /// 事件通道。常规生命周期由本结构体持有发送端（drop 掉它即通知 worker 排空退出）；
+    /// MCP 批处理仅在执行窗口内经 [`Self::batch_sender`] 短期克隆发送端，返回即 drop。
     tx: mpsc::Sender<QueueItem>,
     shared: Arc<QueueShared>,
 }
@@ -383,24 +412,26 @@ impl InputInjector {
         }
     }
 
+    /// 克隆一个短期批处理发送句柄，供异步调用方在释放互斥锁后移入 `spawn_blocking`。
+    pub(crate) fn batch_sender(&self) -> InputBatchSender {
+        InputBatchSender {
+            tx: self.tx.clone(),
+        }
+    }
+
     /// 原子串行执行一批输入事件并同步等待完成结果（MCP Computer Use 专用）。
     ///
     /// - 整批事件在注入线程内连续执行，不会被并发浏览器鼠标移动插队；
     /// - 若中间某步失败，仍会继续执行该批后续所有释放事件（KeyUp/MouseUp），
     ///   绝不遗留卡键/卡鼠标按键；
     /// - 返回首条失败错误（如 Windows UIPI 拦截）或 `Ok(())`。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn execute_batch(
         &self,
         events: Vec<InputEvent>,
         timeout: std::time::Duration,
     ) -> Result<(), String> {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(QueueItem::Batch(events, reply_tx))
-            .map_err(|_| "desktop input backend unavailable (worker exited)".to_string())?;
-        reply_rx
-            .recv_timeout(timeout)
-            .map_err(|_| "desktop input execution timed out".to_string())?
+        execute_batch_on_tx(&self.tx, events, timeout)
     }
 
     /// 注入线程是否还在跑。worker 退出（或后端创建失败）后为 false，调用方

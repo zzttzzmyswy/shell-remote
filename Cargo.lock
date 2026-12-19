@@ -5187,7 +5187,7 @@ dependencies = [
 
 [[package]]
 name = "shell-remote"
-version = "0.59.21"
+version = "0.59.22"
 dependencies = [
  "anyhow",
  "async-stream",
